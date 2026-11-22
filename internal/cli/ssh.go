@@ -118,27 +118,36 @@ func newProxyCmd() *cobra.Command {
 	}
 }
 
-// refreshServer installs this build of castra in the container when the one
-// there is from another build, so a `castra` upgrade on the host never meets
-// an older server that does not know its flags. Most connections cost one
-// hash of the local binary; only the first after an upgrade copies it in.
+// refreshServer puts this castra's server in the container when the one
+// recorded there is from another build, so a `castra` upgrade on the host
+// never meets an older server that does not know its flags. Most connections
+// cost hashing the server builds this castra could install; only the first
+// after an upgrade asks the container for its architecture and copies the
+// matching server in.
 func refreshServer(ctx context.Context, eng engine.Engine, st workspace.State, log io.Writer) error {
-	self, err := readSelf()
-	if err != nil {
+	known, err := serverKnown(st.ServerSum)
+	if err != nil || known {
 		return err
-	}
-	if self.sum == st.ServerSum {
-		return nil
 	}
 	held, err := workspace.Lock(st.Name)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = held.Release() }()
-	if err := installServer(ctx, eng, st, self, log); err != nil {
+	facts, err := probe(ctx, eng, st)
+	if err != nil {
 		return err
 	}
-	st.ServerSum = self.sum
+	srv, err := serverFor(facts.arch)
+	if err != nil {
+		return err
+	}
+	if facts.serverSum != srv.sum {
+		if err := installServer(ctx, eng, st, srv, log); err != nil {
+			return err
+		}
+	}
+	st.ServerSum = srv.sum
 	return workspace.Save(st)
 }
 

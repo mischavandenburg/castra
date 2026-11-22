@@ -6,13 +6,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -21,6 +22,7 @@ import (
 	"github.com/mischavandenburg/castra/internal/config"
 	"github.com/mischavandenburg/castra/internal/devcontainer"
 	"github.com/mischavandenburg/castra/internal/engine"
+	"github.com/mischavandenburg/castra/internal/servers"
 	"github.com/mischavandenburg/castra/internal/sshconfig"
 	"github.com/mischavandenburg/castra/internal/workspace"
 )
@@ -82,6 +84,11 @@ func resolveTarget(target, name string) (string, string, error) {
 }
 
 func up(ctx context.Context, target string, f upFlags, log io.Writer) (workspace.State, error) {
+	// Refuse before anything else, and long before a build that can take
+	// minutes, when this castra has nothing it could put in a Linux container.
+	if len(servers.Linux) == 0 && runtime.GOOS != "linux" {
+		return workspace.State{}, noServersErr(runtime.GOOS)
+	}
 	folder, name, err := resolveTarget(target, f.name)
 	if err != nil {
 		return workspace.State{}, err
@@ -114,7 +121,7 @@ func up(ctx context.Context, target string, f upFlags, log io.Writer) (workspace
 	if err != nil {
 		return workspace.State{}, err
 	}
-	self, err := readSelf()
+	self, err := selfPath()
 	if err != nil {
 		return workspace.State{}, err
 	}
@@ -143,22 +150,23 @@ func up(ctx context.Context, target string, f upFlags, log io.Writer) (workspace
 		return st, err
 	}
 	st.RemoteHome = facts.home
-	if facts.arch != runtime.GOARCH {
-		return st, fmt.Errorf("the container is %s and this castra is %s; mixed architectures need a release build", facts.arch, runtime.GOARCH)
+	srv, err := serverFor(facts.arch)
+	if err != nil {
+		return st, err
 	}
-	if facts.serverSum != self.sum {
-		if err := installServer(ctx, eng, st, self, log); err != nil {
+	if facts.serverSum != srv.sum {
+		if err := installServer(ctx, eng, st, srv, log); err != nil {
 			return st, err
 		}
 	}
-	st.ServerSum = self.sum
+	st.ServerSum = srv.sum
 	if err := writeRemoteEnv(ctx, eng, st, res.MergedConfiguration.RemoteEnv); err != nil {
 		return st, err
 	}
 	if err := workspace.Save(st); err != nil {
 		return st, err
 	}
-	if err := paths.WriteHost(st, self.path); err != nil {
+	if err := paths.WriteHost(st, self); err != nil {
 		return st, err
 	}
 	if changed, err := paths.EnsureInclude(); err != nil {
@@ -186,13 +194,19 @@ func up(ctx context.Context, target string, f upFlags, log io.Writer) (workspace
 	return st, nil
 }
 
-// binary is this castra executable: its path, its bytes and their sha256.
+// binary is a castra build to put in a container as its server: the bytes
+// and their sha256.
 type binary struct {
-	path string
 	data []byte
 	sum  string
 }
 
+func newBinary(data []byte) binary {
+	sum := sha256.Sum256(data)
+	return binary{data: data, sum: hex.EncodeToString(sum[:])}
+}
+
+// readSelf is this castra executable, as a server for a container.
 func readSelf() (binary, error) {
 	path, err := selfPath()
 	if err != nil {
@@ -202,8 +216,74 @@ func readSelf() (binary, error) {
 	if err != nil {
 		return binary{}, err
 	}
-	sum := sha256.Sum256(data)
-	return binary{path: path, data: data, sum: hex.EncodeToString(sum[:])}, nil
+	return newBinary(data), nil
+}
+
+// installRelease is the way out of every case a build without the Linux
+// servers cannot handle.
+const installRelease = "install a release build, as the README's Install section shows"
+
+// serverFor is the castra build to put in a container of architecture arch,
+// where it runs `castra server` for each session. A release build carries the
+// Linux builds for amd64 and arm64 and takes the container's. A build without
+// them, as `go install` makes, copies its own executable, which only works
+// from a Linux host of the container's architecture.
+func serverFor(arch string) (binary, error) {
+	if len(servers.Linux) > 0 {
+		data, ok := servers.Linux[arch]
+		if !ok {
+			return binary{}, fmt.Errorf("the container is %s, and castra's server runs in %s containers",
+				arch, strings.Join(slices.Sorted(maps.Keys(servers.Linux)), " and "))
+		}
+		return newBinary(data), nil
+	}
+	if err := copySelfErr(runtime.GOOS, runtime.GOARCH, arch); err != nil {
+		return binary{}, err
+	}
+	return readSelf()
+}
+
+// copySelfErr says why a castra for goos/goarch without the Linux servers
+// cannot put itself in a container of architecture arch, or nil when it can.
+func copySelfErr(goos, goarch, arch string) error {
+	switch {
+	case goos != "linux":
+		return noServersErr(goos)
+	case arch != goarch:
+		return fmt.Errorf("the container is %s and this castra is %s: built without the Linux servers, "+
+			"as `go install` builds are, castra can only copy itself into containers of its own architecture; %s",
+			arch, goarch, installRelease)
+	}
+	return nil
+}
+
+// noServersErr is the answer on a host that is not Linux when castra carries
+// no Linux servers: its own executable cannot run in a Linux container.
+func noServersErr(goos string) error {
+	return fmt.Errorf("this castra carries no Linux server for the container: it was built without them, "+
+		"as `go install` builds are, and a %s binary cannot run in a Linux container; %s", goos, installRelease)
+}
+
+// serverKnown reports whether sum names a server this castra would install,
+// so a connection can skip asking the container which one it has. A release
+// build knows its two Linux builds, any other build only itself.
+func serverKnown(sum string) (bool, error) {
+	if sum == "" {
+		return false, nil
+	}
+	if len(servers.Linux) > 0 {
+		for _, data := range servers.Linux {
+			if newBinary(data).sum == sum {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+	self, err := readSelf()
+	if err != nil {
+		return false, err
+	}
+	return self.sum == sum, nil
 }
 
 // selfPath is where this castra executable lives, symlinks resolved, as the
@@ -296,19 +376,16 @@ func writeRemoteEnv(ctx context.Context, eng engine.Engine, st workspace.State, 
 	return putRemote(ctx, eng, st, remoteEnvPath(st), "600", data)
 }
 
-// installServer streams castra's own binary into the container, where it runs
-// `castra server` for each session, with its sha256 beside it. Callers skip
-// it when the container already has this build.
-func installServer(ctx context.Context, eng engine.Engine, st workspace.State, self binary, log io.Writer) error {
-	if runtime.GOOS != "linux" {
-		return errors.New("this castra build cannot run inside a Linux container; macOS support is tracked in issue #1")
-	}
+// installServer streams a castra build (from serverFor) into the container,
+// where it runs `castra server` for each session, with its sha256 beside it.
+// Callers skip it when the container already has this build.
+func installServer(ctx context.Context, eng engine.Engine, st workspace.State, srv binary, log io.Writer) error {
 	bin := serverPath(st)
 	fmt.Fprintf(log, "castra: installing the castra server in the container (%s)\n", bin)
-	if err := putRemote(ctx, eng, st, bin, "755", self.data); err != nil {
+	if err := putRemote(ctx, eng, st, bin, "755", srv.data); err != nil {
 		return err
 	}
-	return putRemote(ctx, eng, st, bin+".sha256", "600", []byte(self.sum))
+	return putRemote(ctx, eng, st, bin+".sha256", "600", []byte(srv.sum))
 }
 
 func goArch(uname string) string {

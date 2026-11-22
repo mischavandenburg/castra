@@ -1,1 +1,4 @@
 dist/
+# Written by scripts/release for the release build, never committed.
+/internal/servers/linux_amd64
+/internal/servers/linux_arm64

@@ -1,0 +1,8 @@
+{
+  // An arm64 container, built and run through QEMU on an amd64 host, so
+  // test/e2e/mixed-arch can check that castra puts its arm64 server in it.
+  // No remoteUser: root, so the CLI builds no extra image to change a UID.
+  "name": "castra mixed-arch",
+  "build": { "dockerfile": "Dockerfile", "options": ["--platform=linux/arm64"] },
+  "runArgs": ["--platform=linux/arm64"]
+}

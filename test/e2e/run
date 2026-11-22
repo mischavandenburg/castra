@@ -349,6 +349,22 @@ expect "castra ssh starts it again" back "$(in_ws echo back)"
 expect "the ssh restart keeps the container" "$ctr" "$(ctr_id)"
 on_other "after an ssh restart"
 
+# An upgrade: a connection from a castra whose server the container does not
+# have installs the matching one first and records it, whichever server this
+# build puts in containers (an embedded Linux build, or its own executable).
+record="${XDG_STATE_HOME:-$HOME/.local/state}/castra/workspaces/$name.json"
+server_sum() { sed -n 's/^ *"serverSum": *"\([^"]*\)".*/\1/p' "$record"; }
+good="$(server_sum)"
+check "the record names the installed server" test -n "$good"
+in_ws sh -c 'printf stale > "$HOME/.castra/bin/castra.sha256"'
+sed -i "s/\"serverSum\": *\"$good\"/\"serverSum\": \"stale\"/" "$record"
+out="$(timeout 300 "$CASTRA" ssh "$name" -- true </dev/null 2>&1)"
+check "a connection installs the server the container lacks" grep -q "installing the castra server" <<<"$out"
+expect "the record names the server again" "$good" "$(server_sum)"
+expect "the container's server file names it too" "$good" "$(in_ws sh -c 'cat "$HOME/.castra/bin/castra.sha256"')"
+out="$(timeout 300 "$CASTRA" ssh "$name" -- true </dev/null 2>&1)"
+refute "the next connection installs nothing" grep -q "installing the castra server" <<<"$out"
+
 # stop: the container stops but stays, and up starts the same one again
 started="$(in_ws cat /tmp/castra-started)"
 check "castra stop" timeout 120 "$CASTRA" stop "$name" </dev/null
