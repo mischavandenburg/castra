@@ -62,9 +62,11 @@ func TestStrayFilesAreNoRecords(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := filepath.Join(state, "castra", "workspaces")
+	// macOS ignores case in file names, so no stray name here may differ from
+	// ws1 only by case: it would be ws1.json itself.
 	for file, body := range map[string]string{
 		"ws1 (conflict).json": `{"name": "ws1"}`,
-		"Ws1.json":            `{"name": "Ws1"}`,
+		"Other.json":          `{"name": "Other"}`,
 		"copy.json":           `{"name": "ws1"}`,
 	} {
 		if err := os.WriteFile(filepath.Join(dir, file), []byte(body), 0o600); err != nil {

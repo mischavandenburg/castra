@@ -15,8 +15,12 @@ import (
 
 // hostSetup gives a test its own home and state folder, and returns castra's
 // SSH paths there and the path of this test binary, which is "this castra".
+// It acts as a castra that can serve, as a release build does on any host: a
+// test build on macOS carries no Linux servers and so moves nothing at all
+// (TestNoServerHere covers that).
 func hostSetup(t *testing.T) (sshconfig.Paths, string) {
 	t.Helper()
+	withServers(t, map[string][]byte{"amd64": []byte("linux/amd64 castra"), "arm64": []byte("linux/arm64 castra")})
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	paths, err := sshconfig.DefaultPaths()
