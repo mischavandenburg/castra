@@ -39,14 +39,20 @@ Roman legions built the same camp at every stop. castra builds the same containe
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		// The commands that write castra's SSH files or connect through them
-		// first bring files from an older castra build to this layout and
-		// point every Host block at this castra, so an upgrade never meets a
-		// Host block the new server cannot satisfy, or one naming a castra
-		// that is gone.
+		// first bring files from an older castra build to this layout, so an
+		// upgrade never meets a Host block the new server cannot satisfy.
+		// The ones you run also move the workspaces whose castra is gone to
+		// this one. The proxy does not: it is whichever castra a Host block
+		// names, the old one after an upgrade.
 		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
 			switch cmd.Name() {
-			case "up", "ssh", "proxy", "delete":
-				return migrate(cmd.ErrOrStderr())
+			case "up", "ssh", "delete":
+				if err := migrate(); err != nil {
+					return err
+				}
+				followGone(cmd.ErrOrStderr())
+			case "proxy":
+				return migrate()
 			}
 			return nil
 		},

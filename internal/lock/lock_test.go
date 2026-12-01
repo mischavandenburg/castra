@@ -1,6 +1,7 @@
 package lock
 
 import (
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -42,6 +43,38 @@ func TestSecondHolderWaits(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("second holder still waiting after the first released")
 	}
+}
+
+// TestTryAcquireDoesNotWait: while one holder has the lock, TryAcquire
+// returns ErrBusy at once instead of waiting, and gets the lock after the
+// release.
+func TestTryAcquireDoesNotWait(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "demo.lock")
+	first, err := Acquire(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(chan error, 1)
+	go func() {
+		_, err := TryAcquire(path)
+		got <- err
+	}()
+	select {
+	case err := <-got:
+		if !errors.Is(err, ErrBusy) {
+			t.Fatalf("TryAcquire on a held lock = %v, want ErrBusy", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("TryAcquire waited for a held lock")
+	}
+	if err := first.Release(); err != nil {
+		t.Fatal(err)
+	}
+	second, err := TryAcquire(path)
+	if err != nil {
+		t.Fatalf("TryAcquire after the release: %v", err)
+	}
+	_ = second.Release()
 }
 
 func TestAcquireCreatesTheFile(t *testing.T) {

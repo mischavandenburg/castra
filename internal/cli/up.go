@@ -23,6 +23,7 @@ import (
 	"github.com/mischavandenburg/castra/internal/config"
 	"github.com/mischavandenburg/castra/internal/devcontainer"
 	"github.com/mischavandenburg/castra/internal/engine"
+	"github.com/mischavandenburg/castra/internal/lock"
 	"github.com/mischavandenburg/castra/internal/servers"
 	"github.com/mischavandenburg/castra/internal/sshconfig"
 	"github.com/mischavandenburg/castra/internal/workspace"
@@ -87,7 +88,7 @@ func resolveTarget(target, name string) (string, string, error) {
 func up(ctx context.Context, target string, f upFlags, log io.Writer) (workspace.State, error) {
 	// Refuse before anything else, and long before a build that can take
 	// minutes, when this castra has nothing it could put in a Linux container.
-	if len(servers.Linux) == 0 && runtime.GOOS != "linux" {
+	if noServerHere(runtime.GOOS) {
 		return workspace.State{}, noServersErr(runtime.GOOS)
 	}
 	folder, name, err := resolveTarget(target, f.name)
@@ -302,9 +303,8 @@ func selfPath() (string, error) {
 	return filepath.EvalSymlinks(path)
 }
 
-// migrate brings castra's SSH files from an older build to this layout, then
-// points every workspace's Host block at this castra.
-func migrate(log io.Writer) error {
+// migrate brings castra's SSH files from an older build to this layout.
+func migrate() error {
 	paths, err := sshconfig.DefaultPaths()
 	if err != nil {
 		return err
@@ -313,55 +313,117 @@ func migrate(log io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if err := paths.Migrate(workspace.All, self); err != nil {
-		return err
-	}
-	repoint(paths, self, log)
-	return nil
+	return paths.Migrate(workspace.All, self)
 }
 
-// repoint rewrites, the way `up` writes it, the Host block of every workspace
-// whose ProxyCommand runs another castra than this one. mise keeps every
-// version of castra at its own path, so after an upgrade the blocks still
-// name the old version, and break once it is removed: the first castra
-// command after the upgrade moves them all to the new one, so plain
-// `ssh <name>.castra` keeps working too. Each rewrite holds that workspace's
-// lock and reads its record again, so a workspace deleted meanwhile is not
-// brought back. A workspace that cannot be rewritten is reported and skipped:
-// one broken record never stops a command on another workspace.
-func repoint(paths sshconfig.Paths, self string, log io.Writer) {
-	names, err := workspace.Names()
-	if err != nil {
-		fmt.Fprintf(log, "castra: cannot list the workspaces to point their SSH settings at this castra: %v\n", err)
+// noServerHere reports whether a castra for goos has nothing it could put in
+// a Linux container: built without the Linux servers, as `go install` builds
+// are, on a host that is not Linux.
+func noServerHere(goos string) bool { return len(servers.Linux) == 0 && goos != "linux" }
+
+// followGone points at this castra, the way `up` writes it, the Host block of
+// every workspace whose ProxyCommand names a castra that no longer exists.
+// mise keeps every castra version at its own path, so after an upgrade the
+// blocks still name the old version: they keep working through it while it
+// is installed, and once it is removed the next `castra ssh`, `castra up` or
+// `castra delete` moves them here, so plain `ssh <name>.castra` works again.
+// A workspace whose castra still exists is left alone, so a test build run
+// from anywhere moves no workspace but the one it is used on (pointHere). A
+// build that cannot serve any container moves nothing. A workspace another
+// run holds is skipped, never waited for: that run writes or removes the
+// block itself, and the next command looks again. One workspace's problem is
+// reported and never stops the command.
+func followGone(log io.Writer) {
+	if noServerHere(runtime.GOOS) {
 		return
 	}
+	paths, err := sshconfig.DefaultPaths()
+	if err != nil {
+		fmt.Fprintf(log, "castra: cannot find the SSH settings of your workspaces: %v\n", err)
+		return
+	}
+	self, err := selfPath()
+	if err != nil {
+		fmt.Fprintf(log, "castra: cannot tell where this castra is: %v\n", err)
+		return
+	}
+	names, err := workspace.Names()
+	if err != nil {
+		fmt.Fprintf(log, "castra: cannot list your workspaces: %v\n", err)
+		return
+	}
+	gone := func(bin string, err error) bool { return err == nil && bin != self && !present(bin) }
+	moved := 0
 	for _, name := range names {
-		if ok, err := paths.PointsAt(name, self); err == nil && ok {
+		if !gone(paths.ProxyBinary(name)) {
 			continue
 		}
-		if err := repointOne(paths, name, self); err != nil {
-			fmt.Fprintf(log, "castra: cannot point the SSH settings of workspace %s at this castra: %v\n", name, err)
+		ok, err := pointAt(paths, name, self, gone)
+		switch {
+		case err != nil:
+			fmt.Fprintf(log, "castra: cannot point the SSH settings of workspace %q at this castra: %v\n", name, err)
+		case ok:
+			moved++
 		}
+	}
+	switch moved {
+	case 0:
+	case 1:
+		fmt.Fprintf(log, "castra: 1 workspace named a castra that is gone; its SSH settings now name %s\n", self)
+	default:
+		fmt.Fprintf(log, "castra: %d workspaces named a castra that is gone; their SSH settings now name %s\n", moved, self)
 	}
 }
 
-func repointOne(paths sshconfig.Paths, name, self string) error {
-	held, err := workspace.Lock(name)
+// pointHere points the workspace's Host block at this castra unless it names
+// it already: the workspace you `castra ssh` into follows the castra you ran,
+// as one you `castra up` does. It reports whether the block changed. A build
+// that cannot serve any container changes nothing.
+func pointHere(paths sshconfig.Paths, name, self string) (bool, error) {
+	if noServerHere(runtime.GOOS) {
+		return false, nil
+	}
+	return pointAt(paths, name, self, func(bin string, err error) bool { return err != nil || bin != self })
+}
+
+// pointAt rewrites the workspace's Host block to run self, the way `up`
+// writes it, if stale still holds for the castra the block names once the
+// workspace's lock is held and its record read again. A workspace another run
+// holds, or one deleted meanwhile, is left alone. It reports whether it wrote.
+func pointAt(paths sshconfig.Paths, name, self string, stale func(string, error) bool) (bool, error) {
+	held, err := workspace.TryLock(name)
+	if errors.Is(err, lock.ErrBusy) {
+		return false, nil
+	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer func() { _ = held.Release() }()
 	st, err := workspace.Load(name)
 	if errors.Is(err, workspace.ErrNotFound) {
-		return nil // deleted while this run waited for the lock
+		return false, nil
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
-	if ok, err := paths.PointsAt(name, self); err != nil || ok {
-		return err
+	if !stale(paths.ProxyBinary(name)) {
+		return false, nil
 	}
-	return paths.WriteHost(st, self)
+	if err := paths.WriteHost(st, self); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// present reports whether path is still a file castra could run. Only a path
+// that does not exist counts as gone; any other error, such as a folder that
+// may not be read, leaves the workspace as it is.
+func present(path string) bool {
+	fi, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	return err != nil || fi.Mode().IsRegular()
 }
 
 // castra's files in the remote user's home. The probe passes these names to

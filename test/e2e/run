@@ -9,11 +9,13 @@
 # does not have to run). It starts its own ssh-agent with a throwaway key and
 # its own sshd on 127.0.0.1, where that key can only fetch the test's dotfiles
 # repo, so your agent, your keys and your sshd are never used. It deletes the
-# workspace and the images it made unless --keep is given. It touches your
-# castra files the way any `castra up` does: a workspace record and a Host
-# file, both removed again by `castra delete` at the end, and the Include line
-# castra adds once to ~/.ssh/config, which stays. --strict turns every SKIP
-# into a FAIL, so no check passes by not running; CI runs with it.
+# workspace and the images it made unless --keep is given. It keeps castra's
+# records in a state folder of its own (XDG_STATE_HOME under its temp folder),
+# so castra never sees, moves or touches your workspaces during the run. It
+# writes its workspace's Host file under ~/.ssh/castra/hosts, removed again by
+# `castra delete` at the end, and the Include line castra adds once to
+# ~/.ssh/config, which stays. --strict turns every SKIP into a FAIL, so no
+# check passes by not running; CI runs with it.
 set -uo pipefail
 
 usage() { echo "usage: $0 --engine podman|docker [--keep] [--strict]" >&2; exit 2; }
@@ -42,6 +44,7 @@ here="$(cd "$(dirname "$0")/../.." && pwd)"
 name="castra-e2e-$engine"
 other=docker; [ "$engine" = docker ] && other=podman
 tmp="$(mktemp -d)"
+export XDG_STATE_HOME="$tmp/state"
 dir="$tmp/$name"
 castra_dir="$HOME/.ssh/castra"
 failures=0 passes=0 failed=()
@@ -101,7 +104,7 @@ cleanup() {
       "$engine" images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep -F "vsc-$name-" | xargs -r "$engine" rmi >/dev/null 2>&1
     done
   else
-    echo "kept: workspace $name, files in $tmp"
+    echo "kept: workspace $name, files in $tmp; reach it with XDG_STATE_HOME=$tmp/state castra ssh $name"
   fi
   kill $(jobs -p) 2>/dev/null
   [ -n "${sshd_pid:-}" ] && kill "$sshd_pid" 2>/dev/null

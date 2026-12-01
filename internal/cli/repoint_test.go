@@ -13,12 +13,10 @@ import (
 	"github.com/mischavandenburg/castra/internal/workspace"
 )
 
-// TestPreRunPointsHostBlocksAtThisCastra (issue #5): after an upgrade the Host
-// blocks still name the old castra; the first `castra ssh` points every one at
-// the running castra, leaves a block that already names it alone (same bytes,
-// same mtime), skips and reports a record it cannot read without stopping the
-// others, and does not bring back a block for a workspace without a record.
-func TestPreRunPointsHostBlocksAtThisCastra(t *testing.T) {
+// hostSetup gives a test its own home and state folder, and returns castra's
+// SSH paths there and the path of this test binary, which is "this castra".
+func hostSetup(t *testing.T) (sshconfig.Paths, string) {
+	t.Helper()
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	paths, err := sshconfig.DefaultPaths()
@@ -29,107 +27,212 @@ func TestPreRunPointsHostBlocksAtThisCastra(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := filepath.Join(t.TempDir(), "castra-0.1.0", "castra")
+	return paths, self
+}
 
-	stale := workspace.State{Name: "stale", RemoteUser: "dev"}
-	current := workspace.State{Name: "current", RemoteUser: "dev"}
-	broken := workspace.State{Name: "broken", RemoteUser: "dev"}
-	for _, s := range []workspace.State{stale, current, broken} {
-		if err := workspace.Save(s); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for s, bin := range map[workspace.State]string{stale: old, current: self, broken: old} {
-		if err := paths.WriteHost(s, bin); err != nil {
-			t.Fatal(err)
-		}
-	}
-	// A block left behind with no record must stay as it is.
-	orphan := workspace.State{Name: "orphan", RemoteUser: "dev"}
-	if err := paths.WriteHost(orphan, old); err != nil {
+// workspaceOn saves a record for name and writes its Host block naming bin.
+func workspaceOn(t *testing.T, paths sshconfig.Paths, name, bin string) {
+	t.Helper()
+	st := workspace.State{Name: name, RemoteUser: "dev"}
+	if err := workspace.Save(st); err != nil {
 		t.Fatal(err)
 	}
-	// A record castra cannot read.
+	if err := paths.WriteHost(st, bin); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// aCastra creates an executable file standing in for another castra.
+func aCastra(t *testing.T, name string) string {
+	t.Helper()
+	bin := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return bin
+}
+
+func names(t *testing.T, paths sshconfig.Paths, name string) string {
+	t.Helper()
+	bin, err := paths.ProxyBinary(name)
+	if err != nil {
+		t.Fatalf("ProxyBinary(%s): %v", name, err)
+	}
+	return bin
+}
+
+// untouched records a block's bytes and sets its mtime far in the past, and
+// returns a check that both are still the same.
+func untouched(t *testing.T, path string) func() bool {
+	t.Helper()
+	long := time.Date(2001, 2, 3, 4, 5, 6, 0, time.UTC)
+	if err := os.Chtimes(path, long, long); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return func() bool {
+		after, err := os.ReadFile(path)
+		fi, serr := os.Stat(path)
+		return err == nil && serr == nil && bytes.Equal(before, after) && fi.ModTime().Equal(long)
+	}
+}
+
+// TestPreRunMovesOnlyWorkspacesWhoseCastraIsGone (issue #5 and its review):
+// before up, ssh and delete, castra points at itself the Host block of each
+// workspace whose castra is gone, and of no other. A block naming another
+// castra that still exists keeps its bytes and mtime, so a test build moves
+// nothing it was not used on; so does one naming this castra. A workspace
+// another run holds is skipped without waiting. A record castra cannot read,
+// or one that names another workspace, is reported and skipped without
+// stopping the rest. A block with no record, and a link put in place of a
+// block, are left alone.
+func TestPreRunMovesOnlyWorkspacesWhoseCastraIsGone(t *testing.T) {
+	paths, self := hostSetup(t)
+	other := aCastra(t, "castra-dev")
+	gone := filepath.Join(t.TempDir(), "castra-0.1.0", "castra")
+
+	for _, name := range []string{"gone-a", "gone-b", "busy", "broken", "copy", "linked"} {
+		workspaceOn(t, paths, name, gone)
+	}
+	workspaceOn(t, paths, "kept", other)
+	workspaceOn(t, paths, "current", self)
+	keptAlone := untouched(t, paths.HostFile("kept"))
+	currentAlone := untouched(t, paths.HostFile("current"))
+
+	// A block with no record.
+	if err := paths.WriteHost(workspace.State{Name: "orphan", RemoteUser: "dev"}, gone); err != nil {
+		t.Fatal(err)
+	}
+	orphanAlone := untouched(t, paths.HostFile("orphan"))
+	// A record castra cannot read, and a record that names another workspace.
 	state, err := workspace.StateDir()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(state, "workspaces", "broken.json"), []byte("{not json"), 0o600); err != nil {
+	for file, body := range map[string]string{"broken.json": "{not json", "copy.json": `{"name": "kept"}`} {
+		if err := os.WriteFile(filepath.Join(state, "workspaces", file), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	busyAlone := untouched(t, paths.HostFile("busy"))
+	// A link put in place of a block, to a file that must not change.
+	elsewhere := filepath.Join(t.TempDir(), "elsewhere")
+	if err := os.Rename(paths.HostFile("linked"), elsewhere); err != nil {
 		t.Fatal(err)
 	}
-	long := time.Date(2001, 2, 3, 4, 5, 6, 0, time.UTC)
-	if err := os.Chtimes(paths.HostFile("current"), long, long); err != nil {
+	if err := os.Symlink(elsewhere, paths.HostFile("linked")); err != nil {
 		t.Fatal(err)
 	}
-	before, err := os.ReadFile(paths.HostFile("current"))
+	elsewhereAlone := untouched(t, elsewhere)
+
+	held, err := workspace.Lock("busy")
 	if err != nil {
 		t.Fatal(err)
 	}
-	orphanBefore, err := os.ReadFile(paths.HostFile("orphan"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	defer func() { _ = held.Release() }()
 
 	root := newRootCmd()
 	var stderr bytes.Buffer
 	root.SetErr(&stderr)
 	root.SetOut(&stderr)
 	root.SetArgs([]string{"ssh", "nosuch"})
+	start := time.Now()
 	if err := root.Execute(); !errors.Is(err, workspace.ErrNotFound) {
 		t.Fatalf("castra ssh nosuch: %v, want its own not-found error after the pre-run", err)
 	}
-
-	if ok, err := paths.PointsAt("stale", self); err != nil || !ok {
-		t.Errorf("the stale block does not name this castra (%v, %v):\n%s", ok, err, readFile(t, paths.HostFile("stale")))
-	}
-	after, err := os.ReadFile(paths.HostFile("current"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(before, after) {
-		t.Errorf("the current block was rewritten:\n%s\nwas:\n%s", after, before)
-	}
-	if fi, err := os.Stat(paths.HostFile("current")); err != nil || !fi.ModTime().Equal(long) {
-		t.Errorf("the current block was touched: %v, %v", fi.ModTime(), err)
-	}
-	if ok, err := paths.PointsAt("broken", old); err != nil || !ok {
-		t.Errorf("the unreadable workspace's block changed (%v, %v)", ok, err)
-	}
-	if !strings.Contains(stderr.String(), "workspace broken") {
-		t.Errorf("the unreadable record was not reported; stderr:\n%s", stderr.String())
-	}
-	if strings.Contains(stderr.String(), "stale") || strings.Contains(stderr.String(), "orphan") {
-		t.Errorf("stderr names a workspace that had no problem:\n%s", stderr.String())
-	}
-	if got := readFile(t, paths.HostFile("orphan")); got != string(orphanBefore) {
-		t.Errorf("the block without a record changed:\n%s", got)
-	}
-	if _, err := os.Stat(paths.HostFile("nosuch")); err == nil {
-		t.Error("a Host block appeared for a workspace castra has no record of")
+	if took := time.Since(start); took > 2*time.Second {
+		t.Errorf("the pre-run took %v: it waited for a workspace another run holds", took)
 	}
 
-	// castra version does not run the pre-run: only the commands that write castra's
-	// SSH files or connect through them do.
-	if err := paths.WriteHost(stale, old); err != nil {
-		t.Fatal(err)
+	for _, name := range []string{"gone-a", "gone-b"} {
+		if got := names(t, paths, name); got != self {
+			t.Errorf("%s still names %s, want this castra", name, got)
+		}
 	}
-	root = newRootCmd()
-	root.SetErr(&stderr)
-	root.SetOut(&stderr)
-	root.SetArgs([]string{"version"})
-	if err := root.Execute(); err != nil {
-		t.Fatal(err)
+	for name, alone := range map[string]func() bool{
+		"kept, whose castra exists": keptAlone, "current": currentAlone, "orphan, without a record": orphanAlone,
+		"busy, held by another run": busyAlone, "the file a link points at": elsewhereAlone,
+	} {
+		if !alone() {
+			t.Errorf("the block of %s changed", name)
+		}
 	}
-	if ok, _ := paths.PointsAt("stale", old); !ok {
-		t.Error("castra version rewrote a Host block")
+	out := stderr.String()
+	for _, want := range []string{`workspace "broken"`, `workspace "copy"`, `workspace "linked"`, "2 workspaces named a castra that is gone"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("stderr lacks %q:\n%s", want, out)
+		}
+	}
+	for _, quiet := range []string{"kept", "current", "orphan", "busy"} {
+		if strings.Contains(out, `the SSH settings of workspace "`+quiet+`"`) {
+			t.Errorf("stderr reports %s, which had no problem:\n%s", quiet, out)
+		}
 	}
 }
 
-func readFile(t *testing.T, path string) string {
-	t.Helper()
-	b, err := os.ReadFile(path)
+// TestProxyAndReadOnlyCommandsMoveNothing: the proxy is whichever castra a
+// block names, the old one after an upgrade, so it moves no workspace; and a
+// command that does not touch castra's SSH files runs no pre-run.
+func TestProxyAndReadOnlyCommandsMoveNothing(t *testing.T) {
+	paths, _ := hostSetup(t)
+	gone := filepath.Join(t.TempDir(), "castra-0.1.0", "castra")
+	workspaceOn(t, paths, "ws", gone)
+	for _, args := range [][]string{{"proxy", "nosuch"}, {"version"}} {
+		root := newRootCmd()
+		var out bytes.Buffer
+		root.SetErr(&out)
+		root.SetOut(&out)
+		root.SetArgs(args)
+		_ = root.Execute()
+		if got := names(t, paths, "ws"); got != gone {
+			t.Errorf("castra %s moved ws to %s", strings.Join(args, " "), got)
+		}
+	}
+}
+
+// TestNoServerHere: a castra moves no workspace when it could not serve one,
+// that is a build without the Linux servers on a host that is not Linux.
+func TestNoServerHere(t *testing.T) {
+	withServers(t, nil)
+	if !noServerHere("darwin") || noServerHere("linux") {
+		t.Error("without servers: want no server on darwin and the self-copy on linux")
+	}
+	withServers(t, map[string][]byte{"amd64": []byte("a"), "arm64": []byte("b")})
+	if noServerHere("darwin") || noServerHere("linux") {
+		t.Error("with servers, every host can serve")
+	}
+}
+
+// TestPointHere: the workspace castra ssh connects to follows the castra you
+// run, whatever its block named, and reports a change only once; a workspace
+// another run holds is left as it is, at once.
+func TestPointHere(t *testing.T) {
+	paths, self := hostSetup(t)
+	other := aCastra(t, "castra-release")
+	workspaceOn(t, paths, "ws", other)
+	if moved, err := pointHere(paths, "ws", self); err != nil || !moved {
+		t.Fatalf("pointHere(ws) = %v, %v; want it moved", moved, err)
+	}
+	if got := names(t, paths, "ws"); got != self {
+		t.Errorf("ws names %s, want this castra", got)
+	}
+	if moved, err := pointHere(paths, "ws", self); err != nil || moved {
+		t.Errorf("pointHere again = %v, %v; want nothing to do", moved, err)
+	}
+
+	workspaceOn(t, paths, "held", other)
+	lk, err := workspace.Lock("held")
 	if err != nil {
 		t.Fatal(err)
 	}
-	return string(b)
+	defer func() { _ = lk.Release() }()
+	if moved, err := pointHere(paths, "held", self); err != nil || moved {
+		t.Errorf("pointHere on a held workspace = %v, %v; want it left alone", moved, err)
+	}
+	if got := names(t, paths, "held"); got != other {
+		t.Errorf("held now names %s", got)
+	}
 }

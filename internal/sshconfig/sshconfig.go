@@ -86,7 +86,12 @@ func (p Paths) writeHost(s workspace.State, castraBin string) error {
 	if err != nil {
 		return err
 	}
-	return atomic.WriteFile(p.HostFile(s.Name), []byte(block), 0o600)
+	path := p.HostFile(s.Name)
+	// The file is castra's own: never write through a link put in its place.
+	if fi, err := os.Lstat(path); err == nil && !fi.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file, so castra leaves it alone", path)
+	}
+	return atomic.WriteFile(path, []byte(block), 0o600)
 }
 
 // RemoveHost removes the workspace's Host block.
@@ -104,6 +109,9 @@ func (p Paths) RemoveHost(s workspace.State) error {
 // impersonate anyone on. Every value is encoded for ssh_config here, at the
 // one place that writes it.
 func Render(s workspace.State, castraBin string) (string, error) {
+	if clean, err := workspace.CleanName(s.Name); err != nil || clean != s.Name {
+		return "", fmt.Errorf("workspace name %q is not one castra makes", s.Name)
+	}
 	user, err := value(s.RemoteUser)
 	if err != nil {
 		return "", fmt.Errorf("remote user: %w", err)
@@ -119,7 +127,7 @@ func Render(s workspace.State, castraBin string) (string, error) {
 	b.WriteString("  LogLevel error\n")
 	b.WriteString("  StrictHostKeyChecking no\n")
 	b.WriteString("  UserKnownHostsFile /dev/null\n")
-	b.WriteString(proxyLine(proxy))
+	b.WriteString(proxyPrefix + proxy + "\n")
 	fmt.Fprintf(&b, "  User %s\n", user)
 	b.WriteString("  ServerAliveInterval 30\n")
 	return b.String(), nil
@@ -136,26 +144,42 @@ func ProxyCommand(castraBin, name string) (string, error) {
 	return bin + " proxy " + name, nil
 }
 
-// proxyLine is a Host block's ProxyCommand line, as Render writes it and
-// PointsAt looks for it.
-func proxyLine(proxy string) string { return "  ProxyCommand " + proxy + "\n" }
+// proxyPrefix starts a Host block's ProxyCommand line, as Render writes it
+// and ProxyBinary reads it.
+const proxyPrefix = "  ProxyCommand "
 
-// PointsAt reports whether the workspace's Host block runs castraBin as its
-// ProxyCommand. A workspace without a block does not.
-func (p Paths) PointsAt(name, castraBin string) (bool, error) {
-	proxy, err := ProxyCommand(castraBin, name)
-	if err != nil {
-		return false, err
-	}
+// ProxyBinary is the castra a workspace's Host block runs as its
+// ProxyCommand, read back from the line Render wrote. A missing block is
+// os.ErrNotExist. A line that encoding the path again would not give back
+// exactly is an error, so nothing acts on a line it misread.
+func (p Paths) ProxyBinary(name string) (string, error) {
 	b, err := os.ReadFile(p.HostFile(name))
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	}
 	if err != nil {
-		return false, err
+		return "", err
 	}
-	block, line := string(b), proxyLine(proxy)
-	return strings.HasPrefix(block, line) || strings.Contains(block, "\n"+line), nil
+	for _, line := range strings.Split(string(b), "\n") {
+		rest, ok := strings.CutPrefix(line, proxyPrefix)
+		if !ok {
+			continue
+		}
+		if quoted, ok := strings.CutSuffix(rest, " proxy "+name); ok {
+			bin := unquote(strings.ReplaceAll(quoted, "%%", "%"))
+			if again, err := ProxyCommand(bin, name); err == nil && again == rest {
+				return bin, nil
+			}
+		}
+		break
+	}
+	return "", fmt.Errorf("%s has no ProxyCommand that castra wrote for workspace %s", p.HostFile(name), name)
+}
+
+// unquote reverses shell.Quote. ProxyBinary checks the result by encoding it
+// again.
+func unquote(q string) string {
+	if len(q) >= 2 && q[0] == '\'' && q[len(q)-1] == '\'' {
+		return strings.ReplaceAll(q[1:len(q)-1], `'\''`, "'")
+	}
+	return q
 }
 
 // value encodes s as one ssh_config argument. The grammar has no escape for

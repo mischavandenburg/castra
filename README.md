@@ -29,7 +29,7 @@ mise use -g github:mischavandenburg/castra
 castra doctor
 ```
 
-mise picks your machine's archive and checks its checksum and build provenance. `mise up` upgrades castra and the CLI. An upgrade needs nothing else: the next `castra ssh` or `castra up` points every workspace's SSH settings at the new version, so plain `ssh` keeps working once the old one is gone.
+mise picks your machine's archive and checks its checksum and build provenance. `mise up` upgrades castra and the CLI. After an upgrade, a workspace moves to the new version when you `castra ssh` or `castra up` it, and until then plain `ssh` keeps using the old one. Once the old version is removed, the next `castra ssh`, `castra up` or `castra delete` moves every workspace that still named it, so if plain `ssh` ever says its castra is missing, run `castra ssh` once.
 
 Without mise, install the CLI with npm instead (`npm install -g @devcontainers/cli`), download your archive from the releases page, and put its `castra` binary on your `PATH`. To check a download:
 
@@ -132,7 +132,7 @@ What the container can and cannot reach, and how to report a problem: [SECURITY.
 
 `go test -race ./...` runs the unit tests, which include the SSH server against a real client, the dotfiles script under `sh`, and the quoting that stands between devcontainer.json and the shell. `test/e2e/run --engine podman` (or `docker`) runs the whole surface against the fixture in `test/fixtures/e2e` on a Linux machine with the engine installed: up, ssh in a command and in a terminal, the forwarded agent, scp, port forwarding, host networking, dotfiles cloned over SSH, an idle session, a server upgrade, stop, recreate and delete. `test/e2e/mixed-arch --engine docker` checks that an arm64 container on an amd64 machine gets the arm64 server; it needs a release build and QEMU (`qemu-user-static`). The suite brings its own ssh-agent with a throwaway key and its own sshd on 127.0.0.1 that lets in only that key, so it needs `sshd` installed (the `openssh-server` package; the service does not have to run), and it cleans up after itself.
 
-GitHub Actions runs the same script on every push ([e2e.yml](.github/workflows/e2e.yml)): rootless Podman and Docker, each on Ubuntu 24.04 and 26.04.
+GitHub Actions runs the same script on every push ([e2e.yml](.github/workflows/e2e.yml)): rootless Podman and Docker, each on Ubuntu 24.04 and 26.04, and on Ubuntu 24.04 for arm64.
 
 ## Podman or Docker
 

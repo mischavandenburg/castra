@@ -63,6 +63,15 @@ Without a workspace name, castra shows a menu (or uses the only workspace there 
 			if err != nil {
 				return err
 			}
+			// The workspace you connect to follows the castra you run; if
+			// that fails, the connection still goes through the block as it is.
+			if self, err := selfPath(); err == nil {
+				if moved, err := pointHere(paths, st.Name, self); err != nil {
+					fmt.Fprintf(cmd.ErrOrStderr(), "castra: cannot point the SSH settings of workspace %q at this castra: %v\n", st.Name, err)
+				} else if moved {
+					fmt.Fprintf(cmd.ErrOrStderr(), "castra: the SSH settings of %s now name %s\n", st.Name, self)
+				}
+			}
 			sshPath, err := sshPath()
 			if err != nil {
 				return err
@@ -89,33 +98,43 @@ func newProxyCmd() *cobra.Command {
 		Hidden: true,
 		Args:   cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			st, err := workspace.Load(args[0])
+			argv, err := proxyArgv(cmd.Context(), args[0], cmd.ErrOrStderr())
 			if err != nil {
 				return err
 			}
-			eng, err := engine.Detect(st.Engine)
-			if err != nil {
-				return err
-			}
-			running, err := eng.Running(cmd.Context(), st.ContainerID)
-			if err != nil {
-				return err
-			}
-			if !running {
-				return fmt.Errorf("workspace %s is not running: run `castra up %s`", st.Name, st.Name)
-			}
-			if st, err = refreshServer(cmd.Context(), eng, st, cmd.ErrOrStderr()); err != nil {
-				return err
-			}
-			argv := eng.ExecArgs(st.RemoteUser, st.ContainerID,
-				serverPath(st), "server", "--stdio",
-				"--workdir", st.Workdir,
-				"--workspace", st.Name,
-				"--remote-env-file", remoteEnvPath(st),
-			)
 			return syscall.Exec(argv[0], argv, os.Environ())
 		},
 	}
+}
+
+// proxyArgv is the engine command the proxy replaces itself with: an exec
+// into the server of the container the workspace's record names once any
+// server refresh, and any wait for the lock it took, is over.
+func proxyArgv(ctx context.Context, name string, log io.Writer) ([]string, error) {
+	st, err := workspace.Load(name)
+	if err != nil {
+		return nil, err
+	}
+	eng, err := engine.Detect(st.Engine)
+	if err != nil {
+		return nil, err
+	}
+	running, err := eng.Running(ctx, st.ContainerID)
+	if err != nil {
+		return nil, err
+	}
+	if !running {
+		return nil, fmt.Errorf("workspace %s is not running: run `castra up %s`", st.Name, st.Name)
+	}
+	if st, err = refreshServer(ctx, eng, st, log); err != nil {
+		return nil, err
+	}
+	return eng.ExecArgs(st.RemoteUser, st.ContainerID,
+		serverPath(st), "server", "--stdio",
+		"--workdir", st.Workdir,
+		"--workspace", st.Name,
+		"--remote-env-file", remoteEnvPath(st),
+	), nil
 }
 
 // refreshServer puts this castra's server in the container when the one
@@ -140,6 +159,9 @@ func refreshServer(ctx context.Context, eng engine.Engine, st workspace.State, l
 	// so a stale copy is never probed against or saved over a newer one.
 	if st, err = workspace.Load(st.Name); err != nil {
 		return st, err
+	}
+	if st.Engine != "" && st.Engine != eng.Name {
+		return st, fmt.Errorf("workspace %s moved to %s while this connection waited; connect again", st.Name, st.Engine)
 	}
 	if known, err := serverKnown(st.ServerSum); err != nil || known {
 		return st, err

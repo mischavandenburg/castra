@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/mischavandenburg/castra/internal/engine"
@@ -77,5 +78,54 @@ func TestRefreshServerUsesTheRecordAfterTheLock(t *testing.T) {
 	}
 	if b, err := os.ReadFile(calls); err == nil {
 		t.Errorf("the engine was asked something:\n%s", b)
+	}
+}
+
+// TestProxyExecsIntoTheContainerTheRecordNamesAfterTheLock: the proxy, which
+// waited on the lock while `castra up` replaced the container, execs into the
+// new container, not the one it read about before the wait.
+func TestProxyExecsIntoTheContainerTheRecordNamesAfterTheLock(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	builds := map[string][]byte{"amd64": []byte("linux/amd64 castra"), "arm64": []byte("linux/arm64 castra")}
+	withServers(t, builds)
+	dir := t.TempDir()
+	script := "#!/bin/sh\ncase \"$*\" in *inspect*) echo true ;; *) printf '/home/dev\\nx86_64\\n\\nno\\n' ;; esac\n"
+	if err := os.WriteFile(filepath.Join(dir, "podman"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+
+	before := workspace.State{Name: "demo", Engine: "podman", ContainerID: "old", RemoteUser: "dev", RemoteHome: "/home/dev", Workdir: "/workspaces/demo", ServerSum: "from-another-build"}
+	if err := workspace.Save(before); err != nil {
+		t.Fatal(err)
+	}
+	held, err := workspace.Lock("demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		argv []string
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		argv, err := proxyArgv(context.Background(), "demo", io.Discard)
+		done <- result{argv, err}
+	}()
+	after := before
+	after.ContainerID = "new"
+	after.ServerSum = sumOf(builds["amd64"])
+	if err := workspace.Save(after); err != nil {
+		t.Fatal(err)
+	}
+	if err := held.Release(); err != nil {
+		t.Fatal(err)
+	}
+	r := <-done
+	if r.err != nil {
+		t.Fatalf("proxyArgv: %v", r.err)
+	}
+	if got := strings.Join(r.argv, " "); !strings.Contains(got, " new ") || strings.Contains(got, " old ") {
+		t.Errorf("the proxy would exec %q, want the new container", got)
 	}
 }
