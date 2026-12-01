@@ -328,13 +328,14 @@ func noServerHere(goos string) bool { return len(servers.Linux) == 0 && goos != 
 // is installed, and once it is removed the next `castra ssh`, `castra up` or
 // `castra delete` moves them here, so plain `ssh <name>.castra` works again.
 // A workspace whose castra still exists is left alone, so a test build run
-// from anywhere moves no workspace but the one it is used on (pointHere). A
-// build that cannot serve any container moves nothing. A workspace another
-// run holds is skipped, never waited for: that run writes or removes the
-// block itself, and the next command looks again. One workspace's problem is
-// reported and never stops the command.
-func followGone(log io.Writer) {
-	if noServerHere(runtime.GOOS) {
+// from anywhere takes over nothing that works. A workspace whose castra is
+// gone is broken already, so any castra that can serve on goos may take it;
+// one that cannot moves nothing. A workspace another run holds is skipped,
+// never waited for: that run writes or removes the block itself, and the
+// next command looks again. One workspace's problem is reported and never
+// stops the command.
+func followGone(log io.Writer, goos string) {
+	if noServerHere(goos) {
 		return
 	}
 	paths, err := sshconfig.DefaultPaths()
@@ -377,10 +378,14 @@ func followGone(log io.Writer) {
 
 // pointHere points the workspace's Host block at this castra unless it names
 // it already: the workspace you `castra ssh` into follows the castra you ran,
-// as one you `castra up` does. It reports whether the block changed. A build
-// that cannot serve any container changes nothing.
+// as one you `castra up` does. It reports whether the block changed. Only a
+// release build, which carries the server for every architecture, takes
+// over a workspace this way: a build without the Linux servers could not
+// serve a container of another architecture, and would break a workspace
+// that works. `castra up`, which asks the container first, is how such a
+// build takes one.
 func pointHere(paths sshconfig.Paths, name, self string) (bool, error) {
-	if noServerHere(runtime.GOOS) {
+	if len(servers.Linux) == 0 {
 		return false, nil
 	}
 	return pointAt(paths, name, self, func(bin string, err error) bool { return err != nil || bin != self })

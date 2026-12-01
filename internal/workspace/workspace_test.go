@@ -77,8 +77,12 @@ func TestStrayFilesAreNoRecords(t *testing.T) {
 	if err != nil || strings.Join(names, ",") != "copy,ws1" {
 		t.Errorf("Names() = %q, %v; want copy and ws1 only", names, err)
 	}
-	if _, err := Load("copy"); err == nil || errors.Is(err, ErrNotFound) {
-		t.Errorf("Load(copy), a record naming ws1 = %v, want a refusal", err)
+	if _, err := Load("copy"); !errors.Is(err, ErrOtherWorkspace) {
+		t.Errorf("Load(copy), a record naming ws1 = %v, want ErrOtherWorkspace", err)
+	}
+	// One backup copy does not break castra list and the menus.
+	if all, err := All(); err != nil || len(all) != 1 || all[0].Name != "ws1" {
+		t.Errorf("All() = %+v, %v; want ws1 alone", all, err)
 	}
 	for _, name := range []string{"../workspaces/ws1", "Ws1", "ws1 (conflict)"} {
 		if _, err := Load(name); !errors.Is(err, ErrNotFound) {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"runtime/debug"
 
 	"github.com/spf13/cobra"
@@ -50,7 +51,7 @@ Roman legions built the same camp at every stop. castra builds the same containe
 				if err := migrate(); err != nil {
 					return err
 				}
-				followGone(cmd.ErrOrStderr())
+				followGone(cmd.ErrOrStderr(), runtime.GOOS)
 			case "proxy":
 				return migrate()
 			}

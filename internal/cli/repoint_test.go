@@ -65,6 +65,21 @@ func names(t *testing.T, paths sshconfig.Paths, name string) string {
 	return bin
 }
 
+// within runs f and fails the test at once when f has not returned after d,
+// so a wait on a lock fails the test instead of hanging it.
+func within[T any](t *testing.T, d time.Duration, what string, f func() T) T {
+	t.Helper()
+	done := make(chan T, 1)
+	go func() { done <- f() }()
+	select {
+	case v := <-done:
+		return v
+	case <-time.After(d):
+		t.Fatalf("%s did not return within %v: it waited for a workspace another run holds", what, d)
+		panic("unreachable")
+	}
+}
+
 // untouched records a block's bytes and sets its mtime far in the past, and
 // returns a check that both are still the same.
 func untouched(t *testing.T, path string) func() bool {
@@ -143,12 +158,8 @@ func TestPreRunMovesOnlyWorkspacesWhoseCastraIsGone(t *testing.T) {
 	root.SetErr(&stderr)
 	root.SetOut(&stderr)
 	root.SetArgs([]string{"ssh", "nosuch"})
-	start := time.Now()
-	if err := root.Execute(); !errors.Is(err, workspace.ErrNotFound) {
+	if err := within(t, 5*time.Second, "castra ssh nosuch", root.Execute); !errors.Is(err, workspace.ErrNotFound) {
 		t.Fatalf("castra ssh nosuch: %v, want its own not-found error after the pre-run", err)
-	}
-	if took := time.Since(start); took > 2*time.Second {
-		t.Errorf("the pre-run took %v: it waited for a workspace another run holds", took)
 	}
 
 	for _, name := range []string{"gone-a", "gone-b"} {
@@ -233,10 +244,46 @@ func TestPointHere(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = lk.Release() }()
-	if moved, err := pointHere(paths, "held", self); err != nil || moved {
-		t.Errorf("pointHere on a held workspace = %v, %v; want it left alone", moved, err)
+	type result struct {
+		moved bool
+		err   error
+	}
+	r := within(t, 5*time.Second, "pointHere on a held workspace", func() result {
+		moved, err := pointHere(paths, "held", self)
+		return result{moved, err}
+	})
+	if r.err != nil || r.moved {
+		t.Errorf("pointHere on a held workspace = %v, %v; want it left alone", r.moved, r.err)
 	}
 	if got := names(t, paths, "held"); got != other {
 		t.Errorf("held now names %s", got)
+	}
+}
+
+// TestABuildWithoutServersTakesOverNothingThatWorks: a build without the
+// Linux servers, as `go install` makes, never takes over a workspace that
+// works, since it might not serve its container. It rescues one whose castra
+// is gone on Linux, where it can serve, and nowhere else.
+func TestABuildWithoutServersTakesOverNothingThatWorks(t *testing.T) {
+	paths, self := hostSetup(t)
+	withServers(t, nil)
+	other := aCastra(t, "castra-release")
+	gone := filepath.Join(t.TempDir(), "castra-0.1.0", "castra")
+	workspaceOn(t, paths, "works", other)
+	workspaceOn(t, paths, "broken", gone)
+	if moved, err := pointHere(paths, "works", self); err != nil || moved {
+		t.Errorf("pointHere from a build without servers = %v, %v; want nothing moved", moved, err)
+	}
+	if got := names(t, paths, "works"); got != other {
+		t.Errorf("works now names %s", got)
+	}
+	var log bytes.Buffer
+	followGone(&log, "darwin")
+	if got := names(t, paths, "broken"); got != gone {
+		t.Errorf("a macOS build without servers moved broken to %s", got)
+	}
+	followGone(&log, "linux")
+	if got := names(t, paths, "broken"); got != self {
+		t.Errorf("a Linux build without servers left broken on its gone castra (%s)", got)
 	}
 }

@@ -115,6 +115,10 @@ func lockPath(name string) (string, error) {
 // ErrNotFound means castra has no record of the workspace.
 var ErrNotFound = errors.New("workspace not found")
 
+// ErrOtherWorkspace means a record file holds another workspace's record, as
+// a backup or sync copy of a record does.
+var ErrOtherWorkspace = errors.New("the file holds another workspace's record")
+
 // Load reads the record of one workspace. A name castra would not make has
 // no record, and a record that names another workspace than its file name is
 // an error, so a stray or edited file is never taken for a workspace.
@@ -138,7 +142,7 @@ func Load(name string) (State, error) {
 		return State{}, fmt.Errorf("read %s: %w", p, err)
 	}
 	if s.Name != name {
-		return State{}, fmt.Errorf("%s holds the record of workspace %q, not %s", p, s.Name, name)
+		return State{}, fmt.Errorf("%w: %s holds the record of workspace %q, not %s", ErrOtherWorkspace, p, s.Name, name)
 	}
 	return s, nil
 }
@@ -194,7 +198,9 @@ func Names() ([]string, error) {
 	return names, nil
 }
 
-// All reads every workspace record, sorted by name.
+// All reads every workspace record, sorted by name. A file holding a copy of
+// another workspace's record is skipped, so one backup copy cannot break
+// `castra list` and the menus; any other unreadable record is an error.
 func All() ([]State, error) {
 	names, err := Names()
 	if err != nil {
@@ -203,6 +209,9 @@ func All() ([]State, error) {
 	var out []State
 	for _, name := range names {
 		s, err := Load(name)
+		if errors.Is(err, ErrOtherWorkspace) {
+			continue // a copy of another record, not a workspace of its own
+		}
 		if err != nil {
 			return nil, err
 		}
