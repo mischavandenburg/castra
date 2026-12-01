@@ -39,12 +39,14 @@ Roman legions built the same camp at every stop. castra builds the same containe
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		// The commands that write castra's SSH files or connect through them
-		// first bring files from an older castra build to this layout, so an
-		// upgrade never meets a Host block the new server cannot satisfy.
+		// first bring files from an older castra build to this layout and
+		// point every Host block at this castra, so an upgrade never meets a
+		// Host block the new server cannot satisfy, or one naming a castra
+		// that is gone.
 		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
 			switch cmd.Name() {
 			case "up", "ssh", "proxy", "delete":
-				return migrate()
+				return migrate(cmd.ErrOrStderr())
 			}
 			return nil
 		},

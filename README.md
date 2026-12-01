@@ -29,7 +29,7 @@ mise use -g github:mischavandenburg/castra
 castra doctor
 ```
 
-mise picks your machine's archive and checks its checksum and build provenance. `mise up` upgrades castra and the CLI.
+mise picks your machine's archive and checks its checksum and build provenance. `mise up` upgrades castra and the CLI. An upgrade needs nothing else: the next `castra ssh` or `castra up` points every workspace's SSH settings at the new version, so plain `ssh` keeps working once the old one is gone.
 
 Without mise, install the CLI with npm instead (`npm install -g @devcontainers/cli`), download your archive from the releases page, and put its `castra` binary on your `PATH`. To check a download:
 

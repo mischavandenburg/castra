@@ -146,8 +146,9 @@ func Delete(name string) error {
 	return nil
 }
 
-// All reads every workspace record, sorted by name.
-func All() ([]State, error) {
+// Names lists the workspaces castra has a record of, sorted, without reading
+// the records.
+func Names() ([]string, error) {
 	dir, err := StateDir()
 	if err != nil {
 		return nil, err
@@ -156,9 +157,23 @@ func All() ([]State, error) {
 	if err != nil {
 		return nil, err
 	}
-	var out []State
+	names := make([]string, 0, len(files))
 	for _, f := range files {
-		s, err := Load(strings.TrimSuffix(filepath.Base(f), ".json"))
+		names = append(names, strings.TrimSuffix(filepath.Base(f), ".json"))
+	}
+	sort.Strings(names)
+	return names, nil
+}
+
+// All reads every workspace record, sorted by name.
+func All() ([]State, error) {
+	names, err := Names()
+	if err != nil {
+		return nil, err
+	}
+	var out []State
+	for _, name := range names {
+		s, err := Load(name)
 		if err != nil {
 			return nil, err
 		}

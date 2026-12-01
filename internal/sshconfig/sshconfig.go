@@ -119,7 +119,7 @@ func Render(s workspace.State, castraBin string) (string, error) {
 	b.WriteString("  LogLevel error\n")
 	b.WriteString("  StrictHostKeyChecking no\n")
 	b.WriteString("  UserKnownHostsFile /dev/null\n")
-	fmt.Fprintf(&b, "  ProxyCommand %s\n", proxy)
+	b.WriteString(proxyLine(proxy))
 	fmt.Fprintf(&b, "  User %s\n", user)
 	b.WriteString("  ServerAliveInterval 30\n")
 	return b.String(), nil
@@ -134,6 +134,28 @@ func ProxyCommand(castraBin, name string) (string, error) {
 	// OpenSSH expands %-tokens in ProxyCommand before handing it to the shell.
 	bin := strings.ReplaceAll(shell.Quote(castraBin), "%", "%%")
 	return bin + " proxy " + name, nil
+}
+
+// proxyLine is a Host block's ProxyCommand line, as Render writes it and
+// PointsAt looks for it.
+func proxyLine(proxy string) string { return "  ProxyCommand " + proxy + "\n" }
+
+// PointsAt reports whether the workspace's Host block runs castraBin as its
+// ProxyCommand. A workspace without a block does not.
+func (p Paths) PointsAt(name, castraBin string) (bool, error) {
+	proxy, err := ProxyCommand(castraBin, name)
+	if err != nil {
+		return false, err
+	}
+	b, err := os.ReadFile(p.HostFile(name))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	block, line := string(b), proxyLine(proxy)
+	return strings.HasPrefix(block, line) || strings.Contains(block, "\n"+line), nil
 }
 
 // value encodes s as one ssh_config argument. The grammar has no escape for

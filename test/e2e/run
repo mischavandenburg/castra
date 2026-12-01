@@ -370,6 +370,22 @@ inode="$(stat -c %i "$record")"
 timeout 300 "$CASTRA" ssh "$name" -- true </dev/null >/dev/null 2>&1
 expect "a connection to a container with the right server leaves the record alone" "$inode" "$(stat -c %i "$record")"
 
+# Moving castra, as every mise upgrade does: the first castra command from the
+# new path points the Host block at it, so plain ssh keeps working once the
+# old binary is gone (issue #5). Like any castra command, this points every
+# other workspace on this machine at the castra under test as well.
+host_file="$castra_dir/hosts/$name.conf"
+castra_path="$(readlink -f "$(command -v "$CASTRA")")"
+moved="$tmp/moved/castra"
+mkdir -p "$tmp/moved" && cp "$castra_path" "$moved"
+check "castra ssh from a castra at another path" timeout 300 "$moved" ssh "$name" -- true </dev/null
+expect "the Host block names that castra" 1 "$(count " ProxyCommand $moved proxy $name\$" "$host_file")"
+rm -f -- "$moved"
+refute "plain ssh fails while the Host block names a castra that is gone" timeout 60 ssh "${plain[@]}" "$name.castra" true </dev/null
+check "castra ssh from the castra under test" timeout 300 "$CASTRA" ssh "$name" -- true </dev/null
+expect "the Host block names the castra under test again" 1 "$(count " ProxyCommand $castra_path proxy $name\$" "$host_file")"
+check "plain ssh works again" timeout 60 ssh "${plain[@]}" "$name.castra" true </dev/null
+
 # stop: the container stops but stays, and up starts the same one again
 started="$(in_ws cat /tmp/castra-started)"
 check "castra stop" timeout 120 "$CASTRA" stop "$name" </dev/null

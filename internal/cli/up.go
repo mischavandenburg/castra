@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -302,8 +303,9 @@ func selfPath() (string, error) {
 	return filepath.EvalSymlinks(path)
 }
 
-// migrate brings castra's SSH files from an older build to this layout.
-func migrate() error {
+// migrate brings castra's SSH files from an older build to this layout, then
+// points every workspace's Host block at this castra.
+func migrate(log io.Writer) error {
 	paths, err := sshconfig.DefaultPaths()
 	if err != nil {
 		return err
@@ -312,7 +314,55 @@ func migrate() error {
 	if err != nil {
 		return err
 	}
-	return paths.Migrate(workspace.All, self)
+	if err := paths.Migrate(workspace.All, self); err != nil {
+		return err
+	}
+	repoint(paths, self, log)
+	return nil
+}
+
+// repoint rewrites, the way `up` writes it, the Host block of every workspace
+// whose ProxyCommand runs another castra than this one. mise keeps every
+// version of castra at its own path, so after an upgrade the blocks still
+// name the old version, and break once it is removed: the first castra
+// command after the upgrade moves them all to the new one, so plain
+// `ssh <name>.castra` keeps working too. Each rewrite holds that workspace's
+// lock and reads its record again, so a workspace deleted meanwhile is not
+// brought back. A workspace that cannot be rewritten is reported and skipped:
+// one broken record never stops a command on another workspace.
+func repoint(paths sshconfig.Paths, self string, log io.Writer) {
+	names, err := workspace.Names()
+	if err != nil {
+		fmt.Fprintf(log, "castra: cannot list the workspaces to point their SSH settings at this castra: %v\n", err)
+		return
+	}
+	for _, name := range names {
+		if ok, err := paths.PointsAt(name, self); err == nil && ok {
+			continue
+		}
+		if err := repointOne(paths, name, self); err != nil {
+			fmt.Fprintf(log, "castra: cannot point the SSH settings of workspace %s at this castra: %v\n", name, err)
+		}
+	}
+}
+
+func repointOne(paths sshconfig.Paths, name, self string) error {
+	held, err := workspace.Lock(name)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = held.Release() }()
+	st, err := workspace.Load(name)
+	if errors.Is(err, workspace.ErrNotFound) {
+		return nil // deleted while this run waited for the lock
+	}
+	if err != nil {
+		return err
+	}
+	if ok, err := paths.PointsAt(name, self); err != nil || ok {
+		return err
+	}
+	return paths.WriteHost(st, self)
 }
 
 // castra's files in the remote user's home. The probe passes these names to

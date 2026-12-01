@@ -96,6 +96,42 @@ func TestWriteHostAndRemoveHost(t *testing.T) {
 	}
 }
 
+// TestPointsAt: a Host block points at the castra its ProxyCommand runs, and
+// at no other, not even one whose path or workspace name only starts the same.
+func TestPointsAt(t *testing.T) {
+	p := testPaths(t)
+	if ok, err := p.PointsAt("demo", "/usr/bin/castra"); err != nil || ok {
+		t.Fatalf("no block yet: %v, %v; want false, nil", ok, err)
+	}
+	demo2 := workspace.State{Name: "demo2", RemoteUser: "dev"}
+	for _, s := range []workspace.State{demo, demo2} {
+		if err := p.WriteHost(s, "/opt/my tools/castra"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(p.HostFile("demo2"), []byte("Host demo2.castra\n  ProxyCommand '/opt/my tools/castra' proxy demo\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name, bin string
+		want      bool
+	}{
+		{"demo", "/opt/my tools/castra", true},
+		{"demo", "/opt/my tools/castra2", false},
+		{"demo", "/opt/my", false},
+		{"demo", "/usr/bin/castra", false},
+		{"demo2", "/opt/my tools/castra", false}, // its block proxies demo
+	}
+	for _, c := range cases {
+		if ok, err := p.PointsAt(c.name, c.bin); err != nil || ok != c.want {
+			t.Errorf("PointsAt(%s, %s) = %v, %v; want %v", c.name, c.bin, ok, err, c.want)
+		}
+	}
+	if _, err := p.PointsAt("demo", "/bad\npath"); err == nil {
+		t.Error("a path that cannot be written to ssh_config was accepted")
+	}
+}
+
 // TestMigrateFromKeyedLayouts: both earlier layouts (one shared config and
 // known_hosts; one file per workspace with pins and a client key) end as one
 // DevPod-style host file per workspace, with every key and pin file gone.
