@@ -1,9 +1,16 @@
 name: e2e
 
 # test/e2e/run on GitHub's own runners: rootless Podman and Docker, each on
-# Ubuntu 24.04 (Podman 4.9, Docker 28) and 26.04 (Podman 5.7, Docker 29).
-# Both images are named, not ubuntu-latest, so both engine generations users
+# Ubuntu 24.04 (Podman 4.9, Docker 28) and 26.04 (Podman 5.7, Docker 29), and
+# on Ubuntu 24.04 for arm64, so the arm64 build runs real sessions natively.
+# The images are named, not ubuntu-latest, so both engine generations users
 # meet stay tested and a move of that label cannot change what runs here.
+# Those legs test castra as `go build` makes it; one more runs the build a
+# release makes (scripts/release, the Linux servers embedded), so a tag never
+# publishes a path that no push tested. test/e2e/mixed-arch checks that an
+# arm64 container on an amd64 host gets the arm64 server. A release is also
+# installed and run on macOS (Apple Silicon and Intel), whose runners have no
+# container engine.
 
 on:
   push:
@@ -31,12 +38,20 @@ permissions:
 
 jobs:
   e2e:
-    name: e2e (${{ matrix.os }}, ${{ matrix.engine }})
+    name: e2e (${{ matrix.os }}, ${{ matrix.engine }}${{ matrix.build == 'release' && ', release build' || '' }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-26.04]
+        os: [ubuntu-24.04, ubuntu-26.04, ubuntu-24.04-arm]
         engine: [podman, docker]
+        build: [plain]
+        include:
+          # A release build takes the embedded-server path, which a plain
+          # build never does. Under the release input every leg tests the
+          # published release, so this one repeats the leg above it.
+          - os: ubuntu-26.04
+            engine: podman
+            build: release
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -57,8 +72,14 @@ jobs:
           sudo apt-get -o Acquire::Retries=3 update -q
           sudo apt-get install -yq openssh-server
       - name: Build castra
-        if: inputs.release == ''
+        if: inputs.release == '' && matrix.build == 'plain'
         run: CGO_ENABLED=0 go build -trimpath -o dist/castra .
+      - name: Build castra the way a release does, the Linux servers embedded
+        if: inputs.release == '' && matrix.build == 'release'
+        run: |
+          scripts/release v0.0.0-ci "$RUNNER_TEMP/release"
+          mkdir -p dist
+          tar -xzf "$RUNNER_TEMP/release/castra_0.0.0-ci_linux_amd64.tar.gz" -C dist castra
       - uses: jdx/mise-action@6be3c7ed4c21d4f76b208d351d95aac273ebb76d # v5.2.4
         if: inputs.release != ''
         with:
@@ -95,10 +116,15 @@ jobs:
           ENGINE: ${{ matrix.engine }}
         run: CASTRA="${CASTRA:-$PWD/dist/castra}" test/e2e/run --engine "$ENGINE" --strict 2>&1
 
-  smoke-arm64:
-    name: release on arm64
+  smoke-macos:
+    name: release on macOS (${{ matrix.os }})
     if: inputs.release != ''
-    runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        # Named images, as for Linux: Apple Silicon and Intel.
+        os: [macos-26, macos-26-intel]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
       - uses: jdx/mise-action@6be3c7ed4c21d4f76b208d351d95aac273ebb76d # v5.2.4
@@ -127,9 +153,90 @@ jobs:
           gh attestation verify "$castra" --repo "$GITHUB_REPOSITORY" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml"
           echo "binary: $castra"
           echo "version: $version"
-          sha256sum "$castra"
-      - name: castra --help prints and exits 0
+          shasum -a 256 "$castra"
+      - name: macOS runs it as mise left it
         run: |
           castra=$(mise which castra)
+          if [ "$(uname -m)" = arm64 ]; then
+            # Apple Silicon runs only signed code; Go's linker signs
+            # darwin/arm64 builds ad hoc, also when cross-compiling.
+            codesign --verify --strict --verbose=2 "$castra"
+            codesign -dv "$castra" 2>&1 | tee /dev/stderr | grep -q '^Signature=adhoc'
+          else
+            # Intel Macs run unsigned code, and Go signs only arm64 builds.
+            codesign -dv "$castra" 2>&1 || true
+          fi
+          # Gatekeeper stops files that carry the quarantine attribute, which
+          # browsers set on downloads and mise does not.
+          if xattr -p com.apple.quarantine "$castra" 2>/dev/null; then
+            echo "::error::mise left a quarantine attribute on $castra"
+            exit 1
+          fi
           help=$("$castra" --help)
           printf '%s\n' "$help" | head -n 1
+      - name: castra up gets past the server check, so the binary carries the Linux servers
+        run: |
+          castra=$(mise which castra)
+          demo="$(mktemp -d)/demo"
+          mkdir -p "$demo/.devcontainer"
+          echo '{"image": "debian:trixie-slim"}' > "$demo/.devcontainer/devcontainer.json"
+          # A build without the servers stops at its first check. With a PATH
+          # of the system's own folders, which hold no container engine, a
+          # release build gets past it and stops at the engine check instead;
+          # any other outcome fails this step.
+          if out=$(PATH=/usr/bin:/bin "$castra" up "$demo" 2>&1); then
+            echo "::error::castra up succeeded without a container engine on PATH"
+            exit 1
+          fi
+          printf '%s\n' "$out"
+          if ! grep -q 'no container engine found' <<<"$out"; then
+            echo "::error::castra up did not stop at the engine check, so this build never got past the server check"
+            exit 1
+          fi
+
+  mixed-arch:
+    name: arm64 container on an amd64 host
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        if: inputs.release == ''
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: lts/*
+      - name: Install the devcontainer CLI the way the README tells users
+        run: npm install -g @devcontainers/cli
+      - name: Register QEMU for arm64 with Ubuntu's qemu-user-static
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update -q
+          sudo apt-get install -yq qemu-user-static
+          cat /proc/sys/fs/binfmt_misc/qemu-aarch64
+      - name: Build castra the way a release does, and a plain build that must be refused
+        if: inputs.release == ''
+        run: |
+          scripts/release v0.0.0-ci "$RUNNER_TEMP/release"
+          tar -xzf "$RUNNER_TEMP/release/castra_0.0.0-ci_linux_amd64.tar.gz" -C "$RUNNER_TEMP" castra
+          CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/castra-plain" .
+          echo "CASTRA=$RUNNER_TEMP/castra" >> "$GITHUB_ENV"
+          echo "PLAIN=$RUNNER_TEMP/castra-plain" >> "$GITHUB_ENV"
+      - uses: jdx/mise-action@6be3c7ed4c21d4f76b208d351d95aac273ebb76d # v5.2.4
+        if: inputs.release != ''
+        with:
+          install: false
+          cache: false # a cached install would hide whether a fresh one works
+      - name: Install castra from the release with mise
+        if: inputs.release != ''
+        env:
+          RELEASE: ${{ inputs.release }}
+          GITHUB_TOKEN: ${{ github.token }} # mise's GitHub API calls
+          MISE_USE_VERSIONS_HOST: "false"
+        run: |
+          mise use -g "github:${GITHUB_REPOSITORY}@${RELEASE#v}"
+          echo "CASTRA=$(mise which castra)" >> "$GITHUB_ENV"
+      - name: An arm64 container gets the arm64 server
+        run: test/e2e/mixed-arch --engine docker ${PLAIN:+--plain "$PLAIN"} 2>&1

@@ -85,21 +85,47 @@ func recordPath(name string) (string, error) {
 // never removed: a run waiting on an unlinked file would get a lock nobody
 // else can see, so they stay in the state directory, empty.
 func Lock(name string) (*lock.Lock, error) {
-	dir, err := StateDir()
+	path, err := lockPath(name)
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	return lock.Acquire(path)
+}
+
+// TryLock is Lock without the wait: lock.ErrBusy when another run holds it.
+func TryLock(name string) (*lock.Lock, error) {
+	path, err := lockPath(name)
+	if err != nil {
 		return nil, err
 	}
-	return lock.Acquire(filepath.Join(dir, name+".lock"))
+	return lock.TryAcquire(path)
+}
+
+func lockPath(name string) (string, error) {
+	dir, err := StateDir()
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, name+".lock"), nil
 }
 
 // ErrNotFound means castra has no record of the workspace.
 var ErrNotFound = errors.New("workspace not found")
 
-// Load reads the record of one workspace.
+// ErrOtherWorkspace means a record file holds another workspace's record, as
+// a backup or sync copy of a record does.
+var ErrOtherWorkspace = errors.New("the file holds another workspace's record")
+
+// Load reads the record of one workspace. A name castra would not make has
+// no record, and a record that names another workspace than its file name is
+// an error, so a stray or edited file is never taken for a workspace.
 func Load(name string) (State, error) {
+	if clean, err := CleanName(name); err != nil || clean != name {
+		return State{}, fmt.Errorf("%w: %q (run `castra up` in its folder first)", ErrNotFound, name)
+	}
 	p, err := recordPath(name)
 	if err != nil {
 		return State{}, err
@@ -114,6 +140,9 @@ func Load(name string) (State, error) {
 	var s State
 	if err := json.Unmarshal(b, &s); err != nil {
 		return State{}, fmt.Errorf("read %s: %w", p, err)
+	}
+	if s.Name != name {
+		return State{}, fmt.Errorf("%w: %s holds the record of workspace %q, not %s", ErrOtherWorkspace, p, s.Name, name)
 	}
 	return s, nil
 }
@@ -146,8 +175,10 @@ func Delete(name string) error {
 	return nil
 }
 
-// All reads every workspace record, sorted by name.
-func All() ([]State, error) {
+// Names lists the workspaces castra has a record of, sorted, without reading
+// the records. A file whose name castra would not make, such as a sync
+// conflict's copy or an editor's backup, is not a record.
+func Names() ([]string, error) {
 	dir, err := StateDir()
 	if err != nil {
 		return nil, err
@@ -156,9 +187,31 @@ func All() ([]State, error) {
 	if err != nil {
 		return nil, err
 	}
-	var out []State
+	names := make([]string, 0, len(files))
 	for _, f := range files {
-		s, err := Load(strings.TrimSuffix(filepath.Base(f), ".json"))
+		name := strings.TrimSuffix(filepath.Base(f), ".json")
+		if clean, err := CleanName(name); err == nil && clean == name {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	return names, nil
+}
+
+// All reads every workspace record, sorted by name. A file holding a copy of
+// another workspace's record is skipped, so one backup copy cannot break
+// `castra list` and the menus; any other unreadable record is an error.
+func All() ([]State, error) {
+	names, err := Names()
+	if err != nil {
+		return nil, err
+	}
+	var out []State
+	for _, name := range names {
+		s, err := Load(name)
+		if errors.Is(err, ErrOtherWorkspace) {
+			continue // a copy of another record, not a workspace of its own
+		}
 		if err != nil {
 			return nil, err
 		}

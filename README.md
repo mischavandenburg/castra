@@ -19,7 +19,7 @@ castra builds a devcontainer from your project's `.devcontainer` folder, runs it
 
 You need Podman (or Docker), the OpenSSH client, and Microsoft's [devcontainer CLI](https://github.com/devcontainers/cli) on your `PATH`. castra uses that CLI for all the devcontainer.json work and does not install it for you, so you update it the same way you update your other tools.
 
-castra itself is one static binary, released for Linux on amd64 and arm64 ([releases](https://github.com/mischavandenburg/castra/releases)). macOS comes later.
+castra itself is a single binary, released for Linux and macOS on amd64 and arm64 ([releases](https://github.com/mischavandenburg/castra/releases)). Each release binary carries castra's server for Linux containers on both architectures and copies the matching one into your container, which is what lets castra work from a Mac and with an arm64 container on an amd64 machine. macOS support is new and still being tested ([#1](https://github.com/mischavandenburg/castra/issues/1)).
 
 With [mise](https://mise.jdx.dev):
 
@@ -29,7 +29,7 @@ mise use -g github:mischavandenburg/castra
 castra doctor
 ```
 
-mise picks your machine's archive and checks its checksum and build provenance. `mise up` upgrades castra and the CLI.
+mise picks your machine's archive and checks its checksum and build provenance. `mise up` upgrades castra and the CLI. After an upgrade, a workspace moves to the new version when you `castra ssh` or `castra up` it, and until then plain `ssh` keeps using the old one. Once the old version is removed, the next `castra ssh`, `castra up` or `castra delete` moves every workspace that still named it, so if plain `ssh` ever says its castra is missing, run `castra ssh` once.
 
 Without mise, install the CLI with npm instead (`npm install -g @devcontainers/cli`), download your archive from the releases page, and put its `castra` binary on your `PATH`. To check a download:
 
@@ -38,7 +38,9 @@ sha256sum --check --ignore-missing checksums.txt
 gh attestation verify castra_0.1.0_linux_amd64.tar.gz --repo mischavandenburg/castra
 ```
 
-Building from source needs Go 1.26 or newer and `CGO_ENABLED=0`: castra copies itself into your containers, and only a static binary runs in every image.
+On a Mac (macOS 13 or later), mise is the easy way. To download by hand, use `gh release download` or `curl -LO`, not a browser: macOS refuses to run a program downloaded in a browser until you clear its quarantine mark with `xattr -d com.apple.quarantine castra`.
+
+Building from source needs Go 1.26 or newer and `CGO_ENABLED=0`. A build from source carries no Linux servers, so castra copies itself into your containers instead: that works only on Linux, in containers of your machine's architecture, and only a static binary runs in every image. On a Mac, use a release build.
 
 ```console
 CGO_ENABLED=0 go install github.com/mischavandenburg/castra@latest
@@ -116,7 +118,7 @@ On the first `up` of each new container, castra clones it to `~/dotfiles` inside
 ## How it works
 
 - **Building** is done by Microsoft's devcontainer CLI. Features, lifecycle commands, mounts and `runArgs` behave as the spec says.
-- **SSH** runs over `podman exec -i`. castra copies itself into the container once and runs a small SSH server there for each connection. castra opens no port, on the host or in the container.
+- **SSH** runs over `podman exec -i`. castra copies its Linux server for the container's architecture into the container once (a build from source copies itself) and runs it as a small SSH server for each connection. castra opens no port, on the host or in the container.
 - **Your agent** is forwarded per session. Inside a session, `SSH_AUTH_SOCK` points at a socket that exists only while the session does. Your host's socket is never mounted into the container.
 - **No keys** of castra's own, as in DevPod. The containers are on your own machine and the only way in is the engine's `exec`, so the server asks for no key and OpenSSH does not check its host key.
 - **Port forwarding** works both ways, like DevPod: `ssh -L 8080:localhost:8080 my-project.castra` reaches a server in the container, and `ssh -R` makes one of yours reachable from inside it.
@@ -128,9 +130,9 @@ What the container can and cannot reach, and how to report a problem: [SECURITY.
 
 ## Testing
 
-`go test -race ./...` runs the unit tests, which include the SSH server against a real client, the dotfiles script under `sh`, and the quoting that stands between devcontainer.json and the shell. `test/e2e/run --engine podman` (or `docker`) runs the whole surface against the fixture in `test/fixtures/e2e` on a Linux machine with the engine installed: up, ssh in a command and in a terminal, the forwarded agent, scp, port forwarding, host networking, dotfiles cloned over SSH, an idle session, stop, recreate and delete. It brings its own ssh-agent with a throwaway key and its own sshd on 127.0.0.1 that lets in only that key, so it needs `sshd` installed (the `openssh-server` package; the service does not have to run), and it cleans up after itself.
+`go test -race ./...` runs the unit tests, which include the SSH server against a real client, the dotfiles script under `sh`, and the quoting that stands between devcontainer.json and the shell. `test/e2e/run --engine podman` (or `docker`) runs the whole surface against the fixture in `test/fixtures/e2e` on a Linux machine with the engine installed: up, ssh in a command and in a terminal, the forwarded agent, scp, port forwarding, host networking, dotfiles cloned over SSH, an idle session, a server upgrade, stop, recreate and delete. `test/e2e/mixed-arch --engine docker` checks that an arm64 container on an amd64 machine gets the arm64 server; it needs a release build and QEMU (`qemu-user-static`). The suite brings its own ssh-agent with a throwaway key and its own sshd on 127.0.0.1 that lets in only that key, so it needs `sshd` installed (the `openssh-server` package; the service does not have to run), and it cleans up after itself.
 
-GitHub Actions runs the same script on every push ([e2e.yml](.github/workflows/e2e.yml)): rootless Podman and Docker, each on Ubuntu 24.04 and 26.04.
+GitHub Actions runs the same script on every push ([e2e.yml](.github/workflows/e2e.yml)): rootless Podman and Docker, each on Ubuntu 24.04 and 26.04, and on Ubuntu 24.04 for arm64.
 
 ## Podman or Docker
 

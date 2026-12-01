@@ -63,6 +63,15 @@ Without a workspace name, castra shows a menu (or uses the only workspace there 
 			if err != nil {
 				return err
 			}
+			// The workspace you connect to follows the castra you run; if
+			// that fails, the connection still goes through the block as it is.
+			if self, err := selfPath(); err == nil {
+				if moved, err := pointHere(paths, st.Name, self); err != nil {
+					fmt.Fprintf(cmd.ErrOrStderr(), "castra: cannot point the SSH settings of workspace %q at this castra: %v\n", st.Name, err)
+				} else if moved {
+					fmt.Fprintf(cmd.ErrOrStderr(), "castra: the SSH settings of %s now name %s\n", st.Name, self)
+				}
+			}
 			sshPath, err := sshPath()
 			if err != nil {
 				return err
@@ -89,57 +98,91 @@ func newProxyCmd() *cobra.Command {
 		Hidden: true,
 		Args:   cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			st, err := workspace.Load(args[0])
+			argv, err := proxyArgv(cmd.Context(), args[0], cmd.ErrOrStderr())
 			if err != nil {
 				return err
 			}
-			eng, err := engine.Detect(st.Engine)
-			if err != nil {
-				return err
-			}
-			running, err := eng.Running(cmd.Context(), st.ContainerID)
-			if err != nil {
-				return err
-			}
-			if !running {
-				return fmt.Errorf("workspace %s is not running: run `castra up %s`", st.Name, st.Name)
-			}
-			if err := refreshServer(cmd.Context(), eng, st, cmd.ErrOrStderr()); err != nil {
-				return err
-			}
-			argv := eng.ExecArgs(st.RemoteUser, st.ContainerID,
-				serverPath(st), "server", "--stdio",
-				"--workdir", st.Workdir,
-				"--workspace", st.Name,
-				"--remote-env-file", remoteEnvPath(st),
-			)
 			return syscall.Exec(argv[0], argv, os.Environ())
 		},
 	}
 }
 
-// refreshServer installs this build of castra in the container when the one
-// there is from another build, so a `castra` upgrade on the host never meets
-// an older server that does not know its flags. Most connections cost one
-// hash of the local binary; only the first after an upgrade copies it in.
-func refreshServer(ctx context.Context, eng engine.Engine, st workspace.State, log io.Writer) error {
-	self, err := readSelf()
+// proxyArgv is the engine command the proxy replaces itself with: an exec
+// into the server of the container the workspace's record names once any
+// server refresh, and any wait for the lock it took, is over.
+func proxyArgv(ctx context.Context, name string, log io.Writer) ([]string, error) {
+	st, err := workspace.Load(name)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if self.sum == st.ServerSum {
-		return nil
+	eng, err := engine.Detect(st.Engine)
+	if err != nil {
+		return nil, err
+	}
+	running, err := eng.Running(ctx, st.ContainerID)
+	if err != nil {
+		return nil, err
+	}
+	if !running {
+		return nil, fmt.Errorf("workspace %s is not running: run `castra up %s`", st.Name, st.Name)
+	}
+	if st, err = refreshServer(ctx, eng, st, log); err != nil {
+		return nil, err
+	}
+	return eng.ExecArgs(st.RemoteUser, st.ContainerID,
+		serverPath(st), "server", "--stdio",
+		"--workdir", st.Workdir,
+		"--workspace", st.Name,
+		"--remote-env-file", remoteEnvPath(st),
+	), nil
+}
+
+// refreshServer puts this castra's server in the container when the one
+// recorded there is from another build, so a `castra` upgrade on the host
+// never meets an older server that does not know its flags. Most connections
+// cost hashing the server builds this castra could install; only the first
+// after an upgrade asks the container for its architecture and copies the
+// matching server in. It returns the workspace's record as it stands once
+// any wait for the lock is over, which is the one to connect with: a
+// `castra up` that held the lock may have replaced the container.
+func refreshServer(ctx context.Context, eng engine.Engine, st workspace.State, log io.Writer) (workspace.State, error) {
+	known, err := serverKnown(st.ServerSum)
+	if err != nil || known {
+		return st, err
 	}
 	held, err := workspace.Lock(st.Name)
 	if err != nil {
-		return err
+		return st, err
 	}
 	defer func() { _ = held.Release() }()
-	if err := installServer(ctx, eng, st, self, log); err != nil {
-		return err
+	// Carry on from the record as it is now, not as it was before the wait,
+	// so a stale copy is never probed against or saved over a newer one.
+	if st, err = workspace.Load(st.Name); err != nil {
+		return st, err
 	}
-	st.ServerSum = self.sum
-	return workspace.Save(st)
+	if st.Engine != "" && st.Engine != eng.Name {
+		return st, fmt.Errorf("workspace %s moved to %s while this connection waited; connect again", st.Name, st.Engine)
+	}
+	if known, err := serverKnown(st.ServerSum); err != nil || known {
+		return st, err
+	}
+	facts, err := probe(ctx, eng, st)
+	if err != nil {
+		return st, err
+	}
+	srv, err := serverFor(facts.arch)
+	if err != nil {
+		return st, err
+	}
+	if facts.serverSum != srv.sum {
+		if err := installServer(ctx, eng, st, srv, log); err != nil {
+			return st, err
+		}
+	}
+	st.ServerSum = srv.sum
+	// Saved after every probe, even when nothing changed: test/e2e/run tells
+	// a connection that probed from one that did not by this save.
+	return st, workspace.Save(st)
 }
 
 // newServerCmd runs inside the container. Its stdout is the SSH stream, so

@@ -1,12 +1,24 @@
 #!/usr/bin/env bash
-# Builds castra's release archives: one tarball per architecture, each with
-# the binary, the project's LICENSE and NOTICE, and the licenses of every
-# module linked into the binary, plus a checksums.txt over the two.
+# Builds castra's release archives: one tarball per OS and architecture
+# (linux and darwin, amd64 and arm64), each with the binary, the project's
+# LICENSE and NOTICE, and the licenses of every module linked into the
+# binary, plus a checksums.txt over the four.
+#
+# Every release binary carries the castra server for Linux containers on
+# amd64 and arm64 and installs the one matching the container: a macOS
+# binary cannot run in a Linux container, and a Linux one only in a
+# container of its own architecture. So the script first builds castra for
+# linux/amd64 and linux/arm64 without the servers (the way `go install`
+# builds it) and checks both. The release builds then embed them with
+# -tags castra_embed: internal/servers/embed.go names two files that never
+# exist in the checkout, and an -overlay maps them to the two server builds
+# in the temporary directory, so the checkout is never written to and two
+# runs at once cannot embed each other's servers.
 #
 # The archives are reproducible: the same commit and version give the same
 # bytes, so a release workflow and a maintainer running this by hand produce
 # identical files. Everything is built in a temporary directory and only
-# moved into outdir once all three files exist, so a failed run changes
+# moved into outdir once all five files exist, so a failed run changes
 # nothing outside that temporary directory.
 #
 # Usage: scripts/release vX.Y.Z[-pre] [outdir]   (outdir defaults to dist)
@@ -84,31 +96,35 @@ if ! go mod verify >/dev/null; then
   die "go mod verify failed: the module cache does not match go.sum"
 fi
 
+# The tag the release builds use to embed the servers.
+embed_tag=castra_embed
+server_archs=(amd64 arm64)
+
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
+overlay="$tmp/overlay.json"
 
-# Builds one architecture, then checks what went into the binary and gathers
-# the licenses of the binary itself, the standard library and every module.
-build_arch() {
-  local arch=$1
-  local stage="$tmp/castra_${version#v}_linux_$arch"
-  local bin="$stage/castra"
+# A JSON string holding $1, for the overlay's paths.
+json_string() {
+  local s=${1//\\/\\\\}
+  printf '"%s"' "${s//\"/\\\"}"
+}
+
+# Checks what went into a binary: no module replacement, build lines that are
+# exactly the allowlist for its OS, architecture and tags, and the version
+# stamp. Prints the binary's `go version -m` lines, without their tab.
+#   check_binary <label> <binary> <goos> <goarch> <tags>
+check_binary() {
+  local label=$1 bin=$2 goos=$3 arch=$4 tags=$5
   local info build_lines default_godebug default_godebug_count line want
-  local expected_line got kind path ver rest mod_path mod_dir pkg_dir dir
-  local parent rel dest file name lower pkg_list
+  local expected_line got
   local -a expected=()
-  local -A dep_ver=() seen_module=() found_license=()
-
-  mkdir -p -- "$stage"
-  CGO_ENABLED=0 GOOS=linux GOARCH="$arch" \
-    go build -trimpath -buildvcs=false \
-      -ldflags "-X $module/internal/cli.version=$version" -o "$bin" .
 
   # go version -m indents every setting line with one tab; drop it so the
   # fields below start at the line's first character.
   info=$(go version -m "$bin" | sed -e $'s/^\t//')
   if grep -q '^=>' <<<"$info"; then
-    die "$arch: a module replacement (=>) is in use, so its licenses would come from the wrong module"
+    die "$label: a module replacement (=>) is in use, so its licenses would come from the wrong module"
   fi
 
   # An exact allowlist: the exports above make this the only build the
@@ -120,8 +136,11 @@ build_arch() {
     '-trimpath=true'
     'CGO_ENABLED=0'
     "GOARCH=$arch"
-    'GOOS=linux'
+    "GOOS=$goos"
   )
+  if [ -n "$tags" ]; then
+    expected+=("-tags=$tags")
+  fi
   if [ "$arch" = amd64 ]; then
     expected+=('GOAMD64=v1')
   else
@@ -129,7 +148,7 @@ build_arch() {
   fi
   default_godebug_count=$(grep -c '^DefaultGODEBUG=' <<<"$build_lines" || true)
   if [ "$default_godebug_count" -ne 1 ]; then
-    die "$arch: build info has $default_godebug_count DefaultGODEBUG= build lines, want exactly one"
+    die "$label: build info has $default_godebug_count DefaultGODEBUG= build lines, want exactly one"
   fi
   default_godebug=$(grep '^DefaultGODEBUG=' <<<"$build_lines")
   expected+=("$default_godebug")
@@ -144,32 +163,65 @@ build_arch() {
       fi
     done
     if [ "$want" -ne 1 ]; then
-      die "$arch: build info has the build line '$line', which is not allowed"
+      die "$label: build info has the build line '$line', which is not allowed"
     fi
   done <<<"$build_lines"
   for expected_line in "${expected[@]}"; do
     if ! grep -qxF -- "$expected_line" <<<"$build_lines"; then
-      die "$arch: build info is missing the build line '$expected_line'"
+      die "$label: build info is missing the build line '$expected_line'"
     fi
   done
   line=$(sort <<<"$build_lines" | uniq -d | head -n 1)
   if [ -n "$line" ]; then
-    die "$arch: build info repeats the build line '$line'"
+    die "$label: build info repeats the build line '$line'"
   fi
 
   # Go records -ldflags only when -trimpath is off, so a version string
   # elsewhere in the binary proves nothing. The linker emits version.str
   # only when -X actually applied.
   if ! go tool nm "$bin" | awk -v want="$module/internal/cli.version.str" '$NF == want { found = 1 } END { exit(found ? 0 : 1) }'; then
-    die "$arch: go tool nm lists no $module/internal/cli.version.str, so the version is not stamped"
+    die "$label: go tool nm lists no $module/internal/cli.version.str, so the version is not stamped"
   fi
 
-  if [ "$hostos/$hostarch" = "linux/$arch" ]; then
+  if [ "$hostos/$hostarch" = "$goos/$arch" ]; then
     got=$("$bin" version)
     if [ "$got" != "castra $version" ]; then
-      die "$arch: castra version printed '$got', want 'castra $version'"
+      die "$label: castra version printed '$got', want 'castra $version'"
     fi
   fi
+
+  printf '%s\n' "$info"
+}
+
+# Builds castra for linux on one architecture without the servers and checks
+# it. The release builds embed it through the overlay.
+build_server() {
+  local arch=$1
+  local bin="$tmp/servers/linux_$arch"
+
+  mkdir -p -- "$tmp/servers"
+  CGO_ENABLED=0 GOOS=linux GOARCH="$arch" \
+    go build -trimpath -buildvcs=false \
+      -ldflags "-X $module/internal/cli.version=$version" -o "$bin" .
+  check_binary "server linux/$arch" "$bin" linux "$arch" "" >/dev/null
+}
+
+# Builds one release binary with the servers embedded, checks what went into
+# it, and gathers the licenses of the binary itself, the standard library and
+# every module, the embedded servers' included.
+build_host() {
+  local goos=$1 arch=$2
+  local stage="$tmp/castra_${version#v}_${goos}_$arch"
+  local bin="$stage/castra"
+  local info kind path ver rest mod_path mod_dir pkg_dir dir
+  local parent rel dest file name lower pkg_list server_arch server_info
+  local -A dep_ver=() seen_module=() found_license=()
+
+  mkdir -p -- "$stage"
+  CGO_ENABLED=0 GOOS="$goos" GOARCH="$arch" \
+    go build -trimpath -buildvcs=false -overlay "$overlay" -tags "$embed_tag" \
+      -ldflags "-X $module/internal/cli.version=$version" -o "$bin" .
+  info=$(check_binary "$goos/$arch" "$bin" "$goos" "$arch" "$embed_tag")
 
   cp -- LICENSE NOTICE "$stage/"
   mkdir -p -- "$stage/licenses/go"
@@ -183,9 +235,9 @@ build_arch() {
   # The packages the binary links, each with its module and module folder.
   # Standard-library packages have no module, and castra's own packages are
   # the main module; both are covered by licenses/go/ and the root files.
-  if ! pkg_list=$(GOOS=linux GOARCH="$arch" CGO_ENABLED=0 \
-    go list -deps -f '{{if .Module}}{{if not .Module.Main}}{{.Module.Path}}{{"\t"}}{{.Module.Dir}}{{"\t"}}{{.Dir}}{{end}}{{end}}' .); then
-    die "$arch: go list -deps failed"
+  if ! pkg_list=$(GOOS="$goos" GOARCH="$arch" CGO_ENABLED=0 \
+    go list -deps -overlay "$overlay" -tags "$embed_tag" -f '{{if .Module}}{{if not .Module.Main}}{{.Module.Path}}{{"\t"}}{{.Module.Dir}}{{"\t"}}{{.Dir}}{{end}}{{end}}' .); then
+    die "$goos/$arch: go list -deps failed"
   fi
 
   while IFS=$'\t' read -r mod_path mod_dir pkg_dir; do
@@ -241,26 +293,56 @@ build_arch() {
 
   for path in "${!dep_ver[@]}"; do
     if [ -z "${seen_module[$path]+set}" ]; then
-      die "$arch: go version -m lists module $path, but go list -deps did not"
+      die "$goos/$arch: go version -m lists module $path, but go list -deps did not"
     fi
   done
   for path in "${!seen_module[@]}"; do
     if [ -z "${dep_ver[$path]+set}" ]; then
-      die "$arch: go list -deps found module $path, but go version -m does not list it"
+      die "$goos/$arch: go list -deps found module $path, but go version -m does not list it"
     fi
     if [ -z "${found_license[$path]+set}" ]; then
       die "$path ${dep_ver[$path]}: no LICENSE, LICENCE or COPYING file"
     fi
   done
+
+  # The embedded servers travel in this archive too, so every module they
+  # link must have its licenses here as well.
+  for server_arch in "${server_archs[@]}"; do
+    server_info=$(go version -m "$tmp/servers/linux_$server_arch" | sed -e $'s/^\t//')
+    while IFS=$'\t' read -r kind path ver rest; do
+      [ "$kind" = dep ] || continue
+      if [ -z "${seen_module[$path]+set}" ]; then
+        die "$goos/$arch: the embedded linux/$server_arch server links module $path, whose licenses this archive lacks"
+      fi
+    done <<<"$server_info"
+  done
 }
 
-for arch in amd64 arm64; do
-  build_arch "$arch"
+for arch in "${server_archs[@]}"; do
+  build_server "$arch"
+done
+
+# go build and go list read the files internal/servers/embed.go names from
+# the server builds above, as if they were in the checkout.
+{
+  printf '{"Replace": {'
+  sep=''
+  for arch in "${server_archs[@]}"; do
+    printf '%s%s: %s' "$sep" "$(json_string "$PWD/internal/servers/linux_$arch")" "$(json_string "$tmp/servers/linux_$arch")"
+    sep=', '
+  done
+  printf '}}\n'
+} >"$overlay"
+
+# Sorted by name, which is also the order of the lines in checksums.txt.
+targets=(darwin/amd64 darwin/arm64 linux/amd64 linux/arm64)
+for target in "${targets[@]}"; do
+  build_host "${target%/*}" "${target#*/}"
 done
 
 archives=()
-for arch in amd64 arm64; do
-  base="castra_${version#v}_linux_$arch"
+for target in "${targets[@]}"; do
+  base="castra_${version#v}_${target%/*}_${target#*/}"
   # --sort, a fixed mtime and numeric owner keep the archive byte-identical;
   # --mode lifts the module cache's 0444 and normalises everything else.
   # tar and gzip read options from the environment, so clear TAR_OPTIONS

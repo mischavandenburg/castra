@@ -1,6 +1,7 @@
 package sshconfig
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -93,6 +94,66 @@ func TestWriteHostAndRemoveHost(t *testing.T) {
 	}
 	if _, err := os.Stat(p.HostFile("kept")); err != nil {
 		t.Fatal("removing one workspace touched another")
+	}
+}
+
+// TestProxyBinary: the castra a Host block runs is read back exactly, for
+// every kind of path Render can write, and a block castra did not write for
+// that workspace is an error rather than a guess.
+func TestProxyBinary(t *testing.T) {
+	p := testPaths(t)
+	if _, err := p.ProxyBinary("demo"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("no block yet: %v, want os.ErrNotExist", err)
+	}
+	for _, bin := range []string{"/usr/bin/castra", "/opt/my tools/castra", "/home/it's/castra", "/home/a%b/c%%d/castra", "/opt/ünïcode/castra"} {
+		if err := p.WriteHost(demo, bin); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := p.ProxyBinary("demo"); err != nil || got != bin {
+			t.Errorf("ProxyBinary after writing %q = %q, %v", bin, got, err)
+		}
+	}
+	for what, block := range map[string]string{
+		"another workspace's ProxyCommand": "Host demo.castra\n  ProxyCommand /usr/bin/castra proxy demo2\n",
+		"no ProxyCommand":                  "Host demo.castra\n  User dev\n",
+		"a path castra would have quoted":  "Host demo.castra\n  ProxyCommand /opt/my tools/castra proxy demo\n",
+		"a % castra would have doubled":    "Host demo.castra\n  ProxyCommand /a%b/castra proxy demo\n",
+		"an empty path":                    "Host demo.castra\n  ProxyCommand '' proxy demo\n",
+	} {
+		if err := os.WriteFile(p.HostFile("demo"), []byte(block), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := p.ProxyBinary("demo"); err == nil {
+			t.Errorf("%s: ProxyBinary = %q, want an error", what, got)
+		}
+	}
+}
+
+// TestWriteHostRefusesALinkAndANameCastraDidNotMake: castra never writes a
+// Host block through a link put in place of its own file, nor for a name it
+// would not have made (one that could escape the hosts folder or add lines).
+func TestWriteHostRefusesALinkAndANameCastraDidNotMake(t *testing.T) {
+	p := testPaths(t)
+	if err := os.MkdirAll(p.HostsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(t.TempDir(), "bashrc")
+	if err := os.WriteFile(target, []byte("keep me\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, p.HostFile("demo")); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.WriteHost(demo, "/usr/bin/castra"); err == nil {
+		t.Error("WriteHost wrote through a symlink")
+	}
+	if b, _ := os.ReadFile(target); string(b) != "keep me\n" {
+		t.Errorf("the link's target changed: %q", b)
+	}
+	for _, name := range []string{"../../config.d/zz", "x\nHost *", "Demo", ""} {
+		if err := p.WriteHost(workspace.State{Name: name, RemoteUser: "dev"}, "/usr/bin/castra"); err == nil {
+			t.Errorf("WriteHost accepted the name %q", name)
+		}
 	}
 }
 
