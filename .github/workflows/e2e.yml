@@ -1,15 +1,16 @@
 name: e2e
 
 # test/e2e/run on GitHub's own runners: rootless Podman and Docker, each on
-# Ubuntu 24.04 (Podman 4.9, Docker 28) and 26.04 (Podman 5.7, Docker 29).
-# Both images are named, not ubuntu-latest, so both engine generations users
+# Ubuntu 24.04 (Podman 4.9, Docker 28) and 26.04 (Podman 5.7, Docker 29), and
+# on Ubuntu 24.04 for arm64, so the arm64 build runs real sessions natively.
+# The images are named, not ubuntu-latest, so both engine generations users
 # meet stay tested and a move of that label cannot change what runs here.
-# Those four legs test castra as `go build` makes it; a fifth runs the build a
+# Those legs test castra as `go build` makes it; one more runs the build a
 # release makes (scripts/release, the Linux servers embedded), so a tag never
 # publishes a path that no push tested. test/e2e/mixed-arch checks that an
 # arm64 container on an amd64 host gets the arm64 server. A release is also
-# installed and run on arm64 Linux, and on macOS (Apple Silicon and Intel),
-# whose runners have no container engine.
+# installed and run on macOS (Apple Silicon and Intel), whose runners have no
+# container engine.
 
 on:
   push:
@@ -41,7 +42,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-26.04]
+        os: [ubuntu-24.04, ubuntu-26.04, ubuntu-24.04-arm]
         engine: [podman, docker]
         build: [plain]
         include:
