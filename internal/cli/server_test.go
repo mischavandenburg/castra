@@ -1,8 +1,10 @@
 package cli
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -42,8 +44,40 @@ func TestServerForTakesTheContainersBuild(t *testing.T) {
 		}
 	}
 	_, err := serverFor("riscv64")
-	if err == nil || !strings.Contains(err.Error(), "the container is riscv64, and castra's server runs in amd64 and arm64 containers") {
+	if err == nil || !strings.Contains(err.Error(), `the container is "riscv64", and castra's server runs in amd64 and arm64 containers`) {
 		t.Errorf("serverFor(riscv64) = %v, want the refusal naming both architectures", err)
+	}
+	// The architecture is the container's own answer: a container must not
+	// get an escape sequence through to the user's terminal.
+	_, err = serverFor("\x1b]0;owned\x07")
+	if err == nil || strings.ContainsAny(err.Error(), "\x1b\x07") {
+		t.Errorf("serverFor(an escape sequence) = %q, want a refusal with the bytes quoted", err)
+	}
+}
+
+// TestServerForRefusesAnEmptyServer: a build with -tags castra_embed and empty
+// server files compiles; castra must refuse to install a 0-byte server.
+func TestServerForRefusesAnEmptyServer(t *testing.T) {
+	withServers(t, map[string][]byte{"amd64": {}, "arm64": []byte("linux/arm64 castra")})
+	if _, err := serverFor("amd64"); err == nil || !strings.Contains(err.Error(), "is empty") {
+		t.Errorf("serverFor(amd64) with an empty server = %v, want the refusal", err)
+	}
+	if _, err := serverFor("arm64"); err != nil {
+		t.Errorf("serverFor(arm64): %v", err)
+	}
+}
+
+// TestUpRefusesWithoutServersOffLinux: a build without the Linux servers on a
+// host that is not Linux stops before it reads or builds anything. ci.yml
+// runs the unit tests on macOS, where this one runs.
+func TestUpRefusesWithoutServersOffLinux(t *testing.T) {
+	if runtime.GOOS == "linux" {
+		t.Skip("the refusal is for hosts that are not Linux")
+	}
+	withServers(t, nil)
+	_, err := up(context.Background(), t.TempDir(), upFlags{}, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "carries no Linux server") {
+		t.Fatalf("up on %s without servers = %v, want the refusal", runtime.GOOS, err)
 	}
 }
 
@@ -82,8 +116,8 @@ func TestCopySelfErr(t *testing.T) {
 	}{
 		{"linux", "amd64", "amd64", ""},
 		{"linux", "arm64", "arm64", ""},
-		{"linux", "amd64", "arm64", "the container is arm64 and this castra is amd64"},
-		{"linux", "arm64", "amd64", "the container is amd64 and this castra is arm64"},
+		{"linux", "amd64", "arm64", `the container is "arm64" and this castra is amd64`},
+		{"linux", "arm64", "amd64", `the container is "amd64" and this castra is arm64`},
 		{"darwin", "arm64", "arm64", "a darwin binary cannot run in a Linux container"},
 		{"darwin", "amd64", "amd64", "a darwin binary cannot run in a Linux container"},
 	}

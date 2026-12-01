@@ -1,4 +1,5 @@
 dist/
-# Written by scripts/release for the release build, never committed.
+# The servers a release build embeds. scripts/release passes them through
+# -overlay and never writes them here; a hand-made build might. Never committed.
 /internal/servers/linux_amd64
 /internal/servers/linux_arm64

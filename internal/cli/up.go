@@ -227,13 +227,19 @@ const installRelease = "install a release build, as the README's Install section
 // where it runs `castra server` for each session. A release build carries the
 // Linux builds for amd64 and arm64 and takes the container's. A build without
 // them, as `go install` makes, copies its own executable, which only works
-// from a Linux host of the container's architecture.
+// from a Linux host of the container's architecture. arch is the container's
+// own answer, so messages quote it: a container must not be able to write to
+// the user's terminal.
 func serverFor(arch string) (binary, error) {
 	if len(servers.Linux) > 0 {
 		data, ok := servers.Linux[arch]
 		if !ok {
-			return binary{}, fmt.Errorf("the container is %s, and castra's server runs in %s containers",
+			return binary{}, fmt.Errorf("the container is %q, and castra's server runs in %s containers",
 				arch, strings.Join(slices.Sorted(maps.Keys(servers.Linux)), " and "))
+		}
+		if len(data) == 0 {
+			return binary{}, fmt.Errorf("this castra's server for %s containers is empty: it was built with "+
+				"-tags castra_embed but without the server builds, which scripts/release makes; %s", arch, installRelease)
 		}
 		return newBinary(data), nil
 	}
@@ -250,7 +256,7 @@ func copySelfErr(goos, goarch, arch string) error {
 	case goos != "linux":
 		return noServersErr(goos)
 	case arch != goarch:
-		return fmt.Errorf("the container is %s and this castra is %s: built without the Linux servers, "+
+		return fmt.Errorf("the container is %q and this castra is %s: built without the Linux servers, "+
 			"as `go install` builds are, castra can only copy itself into containers of its own architecture; %s",
 			arch, goarch, installRelease)
 	}

@@ -9,15 +9,17 @@
 # binary cannot run in a Linux container, and a Linux one only in a
 # container of its own architecture. So the script first builds castra for
 # linux/amd64 and linux/arm64 without the servers (the way `go install`
-# builds it), checks both, and writes them to internal/servers, where the
-# release builds embed them with -tags castra_embed. Those two files are
-# never committed and are removed again when the script ends.
+# builds it) and checks both. The release builds then embed them with
+# -tags castra_embed: internal/servers/embed.go names two files that never
+# exist in the checkout, and an -overlay maps them to the two server builds
+# in the temporary directory, so the checkout is never written to and two
+# runs at once cannot embed each other's servers.
 #
 # The archives are reproducible: the same commit and version give the same
 # bytes, so a release workflow and a maintainer running this by hand produce
 # identical files. Everything is built in a temporary directory and only
 # moved into outdir once all five files exist, so a failed run changes
-# nothing outside that temporary directory and internal/servers.
+# nothing outside that temporary directory.
 #
 # Usage: scripts/release vX.Y.Z[-pre] [outdir]   (outdir defaults to dist)
 set -euo pipefail
@@ -94,14 +96,19 @@ if ! go mod verify >/dev/null; then
   die "go mod verify failed: the module cache does not match go.sum"
 fi
 
-# The tag the release builds use to embed the servers, and where they read
-# them from (internal/servers/embed.go names the same two files).
+# The tag the release builds use to embed the servers.
 embed_tag=castra_embed
-servers_dir="$PWD/internal/servers"
 server_archs=(amd64 arm64)
 
 tmp=$(mktemp -d)
-trap 'rm -rf -- "$tmp"; rm -f -- "$servers_dir/linux_amd64" "$servers_dir/linux_arm64"' EXIT
+trap 'rm -rf -- "$tmp"' EXIT
+overlay="$tmp/overlay.json"
+
+# A JSON string holding $1, for the overlay's paths.
+json_string() {
+  local s=${1//\\/\\\\}
+  printf '"%s"' "${s//\"/\\\"}"
+}
 
 # Checks what went into a binary: no module replacement, build lines that are
 # exactly the allowlist for its OS, architecture and tags, and the version
@@ -186,8 +193,8 @@ check_binary() {
   printf '%s\n' "$info"
 }
 
-# Builds castra for linux on one architecture without the servers, checks
-# it, and writes it where the release builds embed it from.
+# Builds castra for linux on one architecture without the servers and checks
+# it. The release builds embed it through the overlay.
 build_server() {
   local arch=$1
   local bin="$tmp/servers/linux_$arch"
@@ -197,7 +204,6 @@ build_server() {
     go build -trimpath -buildvcs=false \
       -ldflags "-X $module/internal/cli.version=$version" -o "$bin" .
   check_binary "server linux/$arch" "$bin" linux "$arch" "" >/dev/null
-  cp -f -- "$bin" "$servers_dir/linux_$arch"
 }
 
 # Builds one release binary with the servers embedded, checks what went into
@@ -213,7 +219,7 @@ build_host() {
 
   mkdir -p -- "$stage"
   CGO_ENABLED=0 GOOS="$goos" GOARCH="$arch" \
-    go build -trimpath -buildvcs=false -tags "$embed_tag" \
+    go build -trimpath -buildvcs=false -overlay "$overlay" -tags "$embed_tag" \
       -ldflags "-X $module/internal/cli.version=$version" -o "$bin" .
   info=$(check_binary "$goos/$arch" "$bin" "$goos" "$arch" "$embed_tag")
 
@@ -230,7 +236,7 @@ build_host() {
   # Standard-library packages have no module, and castra's own packages are
   # the main module; both are covered by licenses/go/ and the root files.
   if ! pkg_list=$(GOOS="$goos" GOARCH="$arch" CGO_ENABLED=0 \
-    go list -deps -tags "$embed_tag" -f '{{if .Module}}{{if not .Module.Main}}{{.Module.Path}}{{"\t"}}{{.Module.Dir}}{{"\t"}}{{.Dir}}{{end}}{{end}}' .); then
+    go list -deps -overlay "$overlay" -tags "$embed_tag" -f '{{if .Module}}{{if not .Module.Main}}{{.Module.Path}}{{"\t"}}{{.Module.Dir}}{{"\t"}}{{.Dir}}{{end}}{{end}}' .); then
     die "$goos/$arch: go list -deps failed"
   fi
 
@@ -315,6 +321,18 @@ build_host() {
 for arch in "${server_archs[@]}"; do
   build_server "$arch"
 done
+
+# go build and go list read the files internal/servers/embed.go names from
+# the server builds above, as if they were in the checkout.
+{
+  printf '{"Replace": {'
+  sep=''
+  for arch in "${server_archs[@]}"; do
+    printf '%s%s: %s' "$sep" "$(json_string "$PWD/internal/servers/linux_$arch")" "$(json_string "$tmp/servers/linux_$arch")"
+    sep=', '
+  done
+  printf '}}\n'
+} >"$overlay"
 
 # Sorted by name, which is also the order of the lines in checksums.txt.
 targets=(darwin/amd64 darwin/arm64 linux/amd64 linux/arm64)

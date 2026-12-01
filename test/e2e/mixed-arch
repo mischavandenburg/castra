@@ -71,7 +71,7 @@ want_version="$("$CASTRA" version)"
 if [ -n "$plain_castra" ]; then
   out="$(timeout 900 "$plain_castra" up "$dir" --engine "$engine" </dev/null 2>&1)"; rc=$?
   check "a castra without the servers refuses the arm64 container (exit $rc)" test "$rc" -ne 0 -a "$rc" -ne 124
-  check "it says why, naming both architectures" grep -q "the container is arm64 and this castra is amd64" <<<"$out"
+  check "it says why, naming both architectures" grep -q 'the container is "arm64" and this castra is amd64' <<<"$out"
 fi
 out="$(timeout 900 "$CASTRA" up "$dir" --engine "$engine" </dev/null 2>&1)"; rc=$?
 expect "castra up on the arm64 container exits 0" 0 "$rc"
@@ -81,6 +81,17 @@ expect "the container is arm64" aarch64 "$(in_ws uname -m)"
 # amd64 server would also run here, natively, so only its header tells.
 expect "the server castra installed is an arm64 build" "b7 00" "$(in_ws sh -c 'od -An -tx1 -j18 -N2 "$HOME/.castra/bin/castra"' | xargs)"
 expect "the server is this release" "$want_version" "$(in_ws sh -c '"$HOME/.castra/bin/castra" version')"
+
+# An upgrade, the way test/e2e/run fakes one: a connection to a container whose
+# server castra does not recognize asks the container its architecture and
+# installs the matching server, here the arm64 one, not the host's own.
+record="${XDG_STATE_HOME:-$HOME/.local/state}/castra/workspaces/$name.json"
+in_ws sh -c 'printf stale > "$HOME/.castra/bin/castra.sha256"'
+sed -i 's/"serverSum": *"[^"]*"/"serverSum": "stale"/' "$record"
+out="$(timeout 300 "$CASTRA" ssh "$name" -- true </dev/null 2>&1)"
+check "a connection after an upgrade installs the server again" grep -q "installing the castra server" <<<"$out"
+expect "the server it installed is the arm64 build" "b7 00" "$(in_ws sh -c 'od -An -tx1 -j18 -N2 "$HOME/.castra/bin/castra"' | xargs)"
+expect "the server it installed is this release" "$want_version" "$(in_ws sh -c '"$HOME/.castra/bin/castra" version')"
 
 echo "mixed-arch on $engine: $passes passed, $failures failed"
 [ "$failures" = 0 ]

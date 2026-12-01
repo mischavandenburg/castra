@@ -19,7 +19,7 @@ castra builds a devcontainer from your project's `.devcontainer` folder, runs it
 
 You need Podman (or Docker), the OpenSSH client, and Microsoft's [devcontainer CLI](https://github.com/devcontainers/cli) on your `PATH`. castra uses that CLI for all the devcontainer.json work and does not install it for you, so you update it the same way you update your other tools.
 
-castra itself is one static binary, released for Linux and macOS on amd64 and arm64 ([releases](https://github.com/mischavandenburg/castra/releases)). Each release binary carries castra's small server for Linux containers on both architectures and copies the matching one into your container, which is what lets castra work from a Mac and with an arm64 container on an amd64 machine. macOS support is new and still being tested ([#1](https://github.com/mischavandenburg/castra/issues/1)).
+castra itself is a single binary, released for Linux and macOS on amd64 and arm64 ([releases](https://github.com/mischavandenburg/castra/releases)). Each release binary carries castra's server for Linux containers on both architectures and copies the matching one into your container, which is what lets castra work from a Mac and with an arm64 container on an amd64 machine. macOS support is new and still being tested ([#1](https://github.com/mischavandenburg/castra/issues/1)).
 
 With [mise](https://mise.jdx.dev):
 
@@ -37,6 +37,8 @@ Without mise, install the CLI with npm instead (`npm install -g @devcontainers/c
 sha256sum --check --ignore-missing checksums.txt
 gh attestation verify castra_0.1.0_linux_amd64.tar.gz --repo mischavandenburg/castra
 ```
+
+On a Mac (macOS 13 or later), mise is the easy way. To download by hand, use `gh release download` or `curl -LO`, not a browser: macOS refuses to run a program downloaded in a browser until you clear its quarantine mark with `xattr -d com.apple.quarantine castra`.
 
 Building from source needs Go 1.26 or newer and `CGO_ENABLED=0`. A build from source carries no Linux servers, so castra copies itself into your containers instead: that works only on Linux, in containers of your machine's architecture, and only a static binary runs in every image. On a Mac, use a release build.
 

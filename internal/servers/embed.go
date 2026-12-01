@@ -4,9 +4,10 @@ package servers
 
 import _ "embed"
 
-// The two files are written by scripts/release just before it builds the
-// release binaries and are never committed. A build with the tag but without
-// them fails to compile, so a release binary can never come out empty.
+// The two files never exist in the checkout: scripts/release builds them and
+// hands them to the release builds through go build's -overlay. A build with
+// the tag but without them fails to compile, and castra refuses to install a
+// server that is empty, so no build ever puts an empty server in a container.
 var (
 	//go:embed linux_amd64
 	linuxAMD64 []byte
