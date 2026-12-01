@@ -104,7 +104,7 @@ func newProxyCmd() *cobra.Command {
 			if !running {
 				return fmt.Errorf("workspace %s is not running: run `castra up %s`", st.Name, st.Name)
 			}
-			if err := refreshServer(cmd.Context(), eng, st, cmd.ErrOrStderr()); err != nil {
+			if st, err = refreshServer(cmd.Context(), eng, st, cmd.ErrOrStderr()); err != nil {
 				return err
 			}
 			argv := eng.ExecArgs(st.RemoteUser, st.ContainerID,
@@ -123,32 +123,42 @@ func newProxyCmd() *cobra.Command {
 // never meets an older server that does not know its flags. Most connections
 // cost hashing the server builds this castra could install; only the first
 // after an upgrade asks the container for its architecture and copies the
-// matching server in.
-func refreshServer(ctx context.Context, eng engine.Engine, st workspace.State, log io.Writer) error {
+// matching server in. It returns the workspace's record as it stands once
+// any wait for the lock is over, which is the one to connect with: a
+// `castra up` that held the lock may have replaced the container.
+func refreshServer(ctx context.Context, eng engine.Engine, st workspace.State, log io.Writer) (workspace.State, error) {
 	known, err := serverKnown(st.ServerSum)
 	if err != nil || known {
-		return err
+		return st, err
 	}
 	held, err := workspace.Lock(st.Name)
 	if err != nil {
-		return err
+		return st, err
 	}
 	defer func() { _ = held.Release() }()
+	// Carry on from the record as it is now, not as it was before the wait,
+	// so a stale copy is never probed against or saved over a newer one.
+	if st, err = workspace.Load(st.Name); err != nil {
+		return st, err
+	}
+	if known, err := serverKnown(st.ServerSum); err != nil || known {
+		return st, err
+	}
 	facts, err := probe(ctx, eng, st)
 	if err != nil {
-		return err
+		return st, err
 	}
 	srv, err := serverFor(facts.arch)
 	if err != nil {
-		return err
+		return st, err
 	}
 	if facts.serverSum != srv.sum {
 		if err := installServer(ctx, eng, st, srv, log); err != nil {
-			return err
+			return st, err
 		}
 	}
 	st.ServerSum = srv.sum
-	return workspace.Save(st)
+	return st, workspace.Save(st)
 }
 
 // newServerCmd runs inside the container. Its stdout is the SSH stream, so
