@@ -229,8 +229,7 @@ const installRelease = "install a release build, as the README's Install section
 // Linux builds for amd64 and arm64 and takes the container's. A build without
 // them, as `go install` makes, copies its own executable, which only works
 // from a Linux host of the container's architecture. arch is the container's
-// own answer, so messages quote it: a container must not be able to write to
-// the user's terminal.
+// own answer, so error messages quote it rather than print it raw.
 func serverFor(arch string) (binary, error) {
 	if len(servers.Linux) > 0 {
 		data, ok := servers.Linux[arch]

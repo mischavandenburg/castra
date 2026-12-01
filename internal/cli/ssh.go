@@ -158,6 +158,8 @@ func refreshServer(ctx context.Context, eng engine.Engine, st workspace.State, l
 		}
 	}
 	st.ServerSum = srv.sum
+	// Saved after every probe, even when nothing changed: test/e2e/run tells
+	// a connection that probed from one that did not by this save.
 	return st, workspace.Save(st)
 }
 

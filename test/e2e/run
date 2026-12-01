@@ -365,8 +365,10 @@ expect "the container's server file names it too" "$good" "$(in_ws sh -c 'cat "$
 out="$(timeout 300 "$CASTRA" ssh "$name" -- true </dev/null 2>&1)"
 refute "the next connection installs nothing" grep -q "installing the castra server" <<<"$out"
 # Nor does it ask the container anything: a connection that probed would save
-# the record again, and every save is a rename that gives the file a new inode.
+# the record again (refreshServer saves after every probe, which is what this
+# check sees), and every save is a rename that gives the file a new inode.
 inode="$(stat -c %i "$record")"
+check "the record has an inode to compare" test -n "$inode"
 timeout 300 "$CASTRA" ssh "$name" -- true </dev/null >/dev/null 2>&1
 expect "a connection to a container with the right server leaves the record alone" "$inode" "$(stat -c %i "$record")"
 

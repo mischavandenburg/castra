@@ -69,15 +69,23 @@ func TestServerForRefusesAnEmptyServer(t *testing.T) {
 
 // TestUpRefusesWithoutServersOffLinux: a build without the Linux servers on a
 // host that is not Linux stops before it reads or builds anything. ci.yml
-// runs the unit tests on macOS, where this one runs.
+// runs the unit tests on macOS, where this one runs. With no engine on PATH
+// and a state directory of its own, a refusal that came too late fails here
+// on any Mac, without touching the user's castra state or starting a build.
 func TestUpRefusesWithoutServersOffLinux(t *testing.T) {
 	if runtime.GOOS == "linux" {
 		t.Skip("the refusal is for hosts that are not Linux")
 	}
+	t.Setenv("PATH", "")
+	state := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", state)
 	withServers(t, nil)
 	_, err := up(context.Background(), t.TempDir(), upFlags{}, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "carries no Linux server") {
 		t.Fatalf("up on %s without servers = %v, want the refusal", runtime.GOOS, err)
+	}
+	if _, err := os.Stat(filepath.Join(state, "castra")); err == nil {
+		t.Error("up wrote castra's state before refusing")
 	}
 }
 
