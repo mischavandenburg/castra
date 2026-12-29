@@ -9,7 +9,7 @@
 
 castra builds a devcontainer from your project's `.devcontainer` folder, runs it on Podman (or Docker) on your own machine, and lets you in over SSH with your ssh-agent forwarded. That's all it does.
 
-> **Status: early.** Tested on Linux with rootless Podman 5 and with Docker 29 (Fedora 43, SELinux enforcing). macOS is not tested yet ([#1](https://github.com/mischavandenburg/castra/issues/1)).
+> **Status: early.** Tested on Linux with rootless Podman and with Docker, and on an Apple Silicon Mac with Rancher Desktop. On a Mac, Podman and Docker Desktop are not tested yet ([#1](https://github.com/mischavandenburg/castra/issues/1)). The versions are in [docs/tested-versions.md](docs/tested-versions.md).
 
 ## Why
 
@@ -19,7 +19,7 @@ castra builds a devcontainer from your project's `.devcontainer` folder, runs it
 
 You need Podman (or Docker), the OpenSSH client, and Microsoft's [devcontainer CLI](https://github.com/devcontainers/cli) on your `PATH`. castra uses that CLI for all the devcontainer.json work and does not install it for you, so you update it the same way you update your other tools.
 
-castra itself is a single binary, released for Linux and macOS on amd64 and arm64 ([releases](https://github.com/mischavandenburg/castra/releases)). Each release binary carries castra's server for Linux containers on both architectures and copies the matching one into your container, which is what lets castra work from a Mac and with an arm64 container on an amd64 machine. macOS support is new and still being tested ([#1](https://github.com/mischavandenburg/castra/issues/1)).
+castra itself is a single binary, released for Linux and macOS on amd64 and arm64 ([releases](https://github.com/mischavandenburg/castra/releases)). Each release binary carries castra's server for Linux containers on both architectures and copies the matching one into your container, which is what lets castra work from a Mac and with an arm64 container on an amd64 machine.
 
 With [mise](https://mise.jdx.dev):
 
@@ -35,7 +35,7 @@ Without mise, install the CLI with npm instead (`npm install -g @devcontainers/c
 
 ```console
 sha256sum --check --ignore-missing checksums.txt
-gh attestation verify castra_0.1.0_linux_amd64.tar.gz --repo mischavandenburg/castra
+gh attestation verify castra_0.2.0_linux_amd64.tar.gz --repo mischavandenburg/castra
 ```
 
 On a Mac (macOS 13 or later), mise is the easy way. To download by hand, use `gh release download` or `curl -LO`, not a browser: macOS refuses to run a program downloaded in a browser until you clear its quarantine mark with `xattr -d com.apple.quarantine castra`.
