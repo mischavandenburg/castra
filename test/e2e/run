@@ -414,8 +414,27 @@ check "recreate changed the container id" test "$new" != "$ctr" -a -n "$new"
 expect "still one container" 1 "$(ctr_count)"
 recreated="$(in_ws cat /tmp/castra-created)"
 check "postCreateCommand ran again" test -n "$recreated" -a "$recreated" != "$created"
+expect "postCreateCommand, silent for 15 s, ran once and to its end" 2 "$(grep -c . <<<"$recreated")"
 check "dotfiles installed in the new container" in_ws test -f /home/vscode/dotfiles/.installed
 check "plain ssh reaches the new container" timeout 60 ssh "${plain[@]}" "$name.castra" true </dev/null
+
+# A missed start event (devcontainers/cli issue 1236), Podman only. The real
+# CLI waits for the event that says its container started, and now and then
+# Podman does not deliver it. Here it never does: a podman in front of the real
+# one drops what `podman events` prints. castra has to notice and finish by
+# itself. When a CLI release no longer needs the event, the second check fails,
+# and castra's watching can go.
+if [ "$engine" = podman ]; then
+  mkdir "$tmp/deaf"
+  printf '#!/bin/sh\n[ "$1" = events ] && exec >/dev/null\nexec %q "$@"\n' "$(command -v podman)" > "$tmp/deaf/podman"
+  chmod +x "$tmp/deaf/podman"
+  out="$(PATH="$tmp/deaf:$PATH" timeout 180 "$CASTRA" up "$dir" --engine podman --dotfiles "$remote" --recreate </dev/null 2>&1)"; rc=$?
+  expect "a missed start event: up finishes by itself" 0 "$rc"
+  expect "a missed start event: one line says so" 1 "$(grep -c '^castra: .*issue 1236' <<<"$out")"
+  expect "a missed start event: still one container" 1 "$(ctr_count)"
+  expect "a missed start event: postCreateCommand ran once and to its end" 2 "$(in_ws cat /tmp/castra-created | grep -c .)"
+  check "a missed start event: postStartCommand ran" in_ws test -f /tmp/castra-started
+fi
 
 # delete: container and records gone, images, volumes and the folder kept
 images_before="$("$engine" images -q | sort -u | wc -l)"

@@ -1,7 +1,9 @@
 {
   // The shape castra is tested against: a Dockerfile build, a non-root user,
   // host networking, labels off, a bind mount with the z option, container
-  // env, remote env, and both lifecycle hooks.
+  // env, remote env, and both lifecycle hooks. postCreateCommand is
+  // silent for longer than castra lets a stuck CLI wait, and leaves two lines
+  // only when it ran once and to its end.
   "name": "castra e2e",
   "build": { "dockerfile": "Dockerfile" },
   "remoteUser": "vscode",
@@ -11,6 +13,6 @@
   "mounts": [
     "source=${localWorkspaceFolder}/mounted,target=/mnt/fixture,type=bind,z"
   ],
-  "postCreateCommand": "date +%s%N > /tmp/castra-created",
+  "postCreateCommand": "date +%s%N >> /tmp/castra-created; sleep 15; date +%s%N >> /tmp/castra-created",
   "postStartCommand": "date +%s%N > /tmp/castra-started"
 }

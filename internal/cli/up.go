@@ -134,9 +134,16 @@ func up(ctx context.Context, target string, f upFlags, log io.Writer) (workspace
 	// (it is in its own group, so the signal alone would not reach it).
 	// Everywhere else castra dies on the signal the ordinary way.
 	buildCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
-	res, err := devcontainer.Up(buildCtx, devcontainer.UpOptions{
+	opts := devcontainer.UpOptions{
 		CLI: cli.Path, EnginePath: eng.Path, Folder: folder, Name: name, Recreate: f.recreate, Stderr: log,
-	})
+	}
+	if eng.Name == "podman" { // the stall it watches for has not been seen on Docker
+		opts.Running = func(ctx context.Context) bool {
+			states, _ := eng.States(ctx, workspace.Label+"="+name)
+			return slices.Contains(slices.Collect(maps.Values(states)), "running")
+		}
+	}
+	res, err := devcontainer.Up(buildCtx, opts)
 	stop()
 	if err != nil {
 		return workspace.State{}, err

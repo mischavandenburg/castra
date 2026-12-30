@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -120,9 +121,15 @@ type UpOptions struct {
 	Recreate   bool
 	Stderr     io.Writer
 	// HangGrace is how long castra waits for the CLI to exit after it has
-	// printed its result (devcontainers/cli issue 1236: on Podman it can wait
-	// forever for a start event it already missed).
+	// printed its result.
 	HangGrace time.Duration
+	// Running reports whether the workspace's container is running. Set, it
+	// makes Up watch for a CLI that missed the container's start event and
+	// waits for it forever (devcontainers/cli issue 1236, seen on Podman).
+	Running func(context.Context) bool
+	// StallGrace is how long the container may run while the CLI still waits
+	// for its start event, which normally takes well under a second.
+	StallGrace time.Duration
 }
 
 // Args is the argv castra passes to `devcontainer`. Dotfiles flags are never
@@ -164,9 +171,31 @@ type Result struct {
 	} `json:"mergedConfiguration"`
 }
 
+// errStalled is a CLI that waits for the start event of a container that has
+// long been running.
+var errStalled = errors.New("the devcontainer CLI got stuck waiting for the container to start, although it runs (devcontainers/cli issue 1236); try again")
+
 // Up runs `devcontainer up` and returns its result. Build output streams to
-// opts.Stderr as it happens.
+// opts.Stderr as it happens. A CLI that stalls on a missed start event is
+// ended and run once more: it then finds the container running, needs no start
+// event, and does the lifecycle commands, none of which the first run reached.
 func Up(ctx context.Context, opts UpOptions) (Result, error) {
+	res, err := run(ctx, opts)
+	if !errors.Is(err, errStalled) {
+		return res, err
+	}
+	if ctx.Err() != nil { // Ctrl-C while the stuck CLI was being ended
+		return Result{}, ctx.Err()
+	}
+	if opts.Stderr != nil {
+		fmt.Fprintln(opts.Stderr, "castra: the container runs, but the devcontainer CLI got stuck waiting for it (devcontainers/cli issue 1236); running the CLI again to finish")
+	}
+	opts.Recreate = false
+	return run(ctx, opts)
+}
+
+// run is one run of `devcontainer up`.
+func run(ctx context.Context, opts UpOptions) (Result, error) {
 	grace := opts.HangGrace
 	if grace == 0 {
 		grace = 30 * time.Second
@@ -209,10 +238,16 @@ func Up(ctx context.Context, opts UpOptions) (Result, error) {
 		}
 	}()
 
+	watchCtx, stopWatching := context.WithCancel(ctx)
+	defer stopWatching()
+
 	var res Result
 	var ok bool
 	select {
 	case res, ok = <-results:
+	case <-stalled(watchCtx, cmd.Process.Pid, opts):
+		terminate(cmd, results)
+		return Result{}, errStalled
 	case <-ctx.Done():
 		terminate(cmd, results)
 		return Result{}, ctx.Err()
@@ -222,7 +257,7 @@ func Up(ctx context.Context, opts UpOptions) (Result, error) {
 	}
 
 	// The result is in. Give the CLI time to exit (stdout closes when it does),
-	// then stop waiting: on Podman it can hang here (devcontainers/cli #1236).
+	// then stop waiting.
 	select {
 	case <-results:
 		if err := cmd.Wait(); err != nil && res.Outcome == "success" && opts.Stderr != nil {
@@ -244,6 +279,89 @@ func Up(ctx context.Context, opts UpOptions) (Result, error) {
 		return res, fmt.Errorf("devcontainer up result lacks containerId or remoteUser")
 	}
 	return res, nil
+}
+
+// stalled returns a channel that closes once the CLI, the leader of process
+// group pgid, has waited opts.StallGrace for the start event of a container
+// that is running. Silence alone proves nothing, because a build or a
+// postCreateCommand can be quiet for many minutes. The wait itself is visible:
+// see waitsForStart.
+func stalled(ctx context.Context, pgid int, opts UpOptions) <-chan struct{} {
+	found := make(chan struct{})
+	if opts.Running == nil {
+		return found
+	}
+	grace := opts.StallGrace
+	if grace == 0 {
+		grace = 10 * time.Second
+	}
+	go func() {
+		tick := time.NewTicker(grace / 5)
+		defer tick.Stop()
+		var since time.Time
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+			}
+			// waitsForStart comes last too: the event may arrive while the
+			// engine is asked, and the CLI may then not be stopped any more.
+			if !waitsForStart(ctx, pgid) || !opts.Running(ctx) || !waitsForStart(ctx, pgid) {
+				since = time.Time{}
+				continue
+			}
+			if since.IsZero() {
+				since = time.Now()
+			}
+			if time.Since(since) >= grace {
+				close(found)
+				return
+			}
+		}
+	}()
+	return found
+}
+
+// waitsForStart reports whether the CLI, the leader of process group pgid, has
+// its `podman events --format json --filter event=start` running. The CLI
+// starts it right before the container and kills it when the start event
+// arrives, before the first lifecycle command. So while it lives, no lifecycle
+// command has begun, and ending the CLI loses nothing.
+//
+// Two things look like that wait and are not. The CLI's `podman run` stays
+// attached and carries the user's own commands in its arguments, so the whole
+// tail is compared. And the CLI kills only the process it started: when podman
+// is a script that runs the real one, the real one lives on in the group, cut
+// off from the CLI. So the wait has to descend from the CLI. When ps cannot
+// tell, the answer is no and castra keeps waiting.
+func waitsForStart(ctx context.Context, pgid int) bool {
+	out, err := exec.CommandContext(ctx, "ps", "-A", "-ww", "-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", "args=").Output()
+	if err != nil {
+		return false
+	}
+	leader := strconv.Itoa(pgid)
+	parent := map[string]string{} // of every process in the group
+	var waits []string            // those that look like the wait
+	for _, line := range strings.Split(string(out), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 4 || f[2] != leader {
+			continue
+		}
+		parent[f[0]] = f[1]
+		if strings.HasSuffix(strings.Join(f, " "), " events --format json --filter event=start") {
+			waits = append(waits, f[0])
+		}
+	}
+	for _, pid := range waits {
+		for range parent { // no line of descent is longer than the group
+			if pid == leader {
+				return true
+			}
+			pid = parent[pid]
+		}
+	}
+	return false
 }
 
 // terminate ends the CLI and everything it started: SIGTERM to the process
