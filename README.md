@@ -31,14 +31,27 @@ castra doctor
 
 mise picks your machine's archive and checks its checksum and build provenance. `mise up` upgrades castra and the CLI. After an upgrade, a workspace moves to the new version when you `castra ssh` or `castra up` it, and until then plain `ssh` keeps using the old one. Once the old version is removed, the next `castra ssh`, `castra up` or `castra delete` moves every workspace that still named it, so if plain `ssh` ever says its castra is missing, run `castra ssh` once.
 
-Without mise, install the CLI with npm instead (`npm install -g @devcontainers/cli`), download your archive from the releases page, and put its `castra` binary on your `PATH`. To check a download:
+Without mise, install the CLI with npm instead (`npm install -g @devcontainers/cli`) and get castra with curl. This puts the latest release in `~/.local/bin`:
+
+```console
+VERSION=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/mischavandenburg/castra/releases/latest | sed 's/.*\/v//')
+OS=$(uname -s | tr 'A-Z' 'a-z')
+ARCH=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
+mkdir -p ~/.local/bin
+curl -fsSL "https://github.com/mischavandenburg/castra/releases/download/v${VERSION}/castra_${VERSION}_${OS}_${ARCH}.tar.gz" | tar -xzf - -C ~/.local/bin castra
+~/.local/bin/castra doctor
+```
+
+If your shell then says `castra: command not found`, add `export PATH="$HOME/.local/bin:$PATH"` to your `~/.zshrc` or `~/.bashrc` and open a new shell. To upgrade, run the same lines again.
+
+curl does not check the download for you. To do that, download the archive and `checksums.txt` from the releases page into one folder and run this there, with your archive's name:
 
 ```console
 sha256sum --check --ignore-missing checksums.txt
-gh attestation verify castra_0.2.0_linux_amd64.tar.gz --repo mischavandenburg/castra
+gh attestation verify castra_0.2.1_linux_amd64.tar.gz --repo mischavandenburg/castra
 ```
 
-On a Mac (macOS 13 or later), mise is the easy way. To download by hand, use `gh release download` or `curl -LO`, not a browser: macOS refuses to run a program downloaded in a browser until you clear its quarantine mark with `xattr -d com.apple.quarantine castra`.
+On a Mac (macOS 13 or later), mise is the easy way. To download by hand, use the curl lines above or `gh release download`, not a browser: macOS refuses to run a program downloaded in a browser until you clear its quarantine mark with `xattr -d com.apple.quarantine castra`.
 
 Building from source needs Go 1.26 or newer and `CGO_ENABLED=0`. A build from source carries no Linux servers, so castra copies itself into your containers instead: that works only on Linux, in containers of your machine's architecture, and only a static binary runs in every image. On a Mac, use a release build.
 
