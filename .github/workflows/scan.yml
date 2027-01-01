@@ -1,0 +1,63 @@
+name: scan
+
+# ci.yml looks at the code on main when someone pushes. This looks at the
+# binaries people have installed, once a week.
+# Which step fails says what happened: the first one, the scan broke; the
+# second one, a published binary has a known vulnerability.
+# GitHub switches a schedule off after 60 days without activity in the
+# repository, and says nothing here when it does. The maintainer's own weekly
+# check looks for that.
+
+on:
+  schedule:
+    - cron: "23 3 * * 1" # Mondays, 03:23 UTC
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "Release to scan, like v0.2.1 (empty: the newest)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: The scan runs to its end
+        id: scan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ inputs.release }}
+        run: |
+          # Three tries: a download that fails once is not worth a mail.
+          for try in 1 2 3; do
+            code=0
+            scripts/scan-release ${RELEASE:+"$RELEASE"} > report.txt || code=$?
+            cat report.txt
+            case "$code" in 0|3) break ;; esac
+            [ "$try" = 3 ] || sleep 60
+          done
+          case "$code" in
+            0) tail -n 1 report.txt >> "$GITHUB_STEP_SUMMARY" ;;
+            3) echo "found=$(tail -n 1 report.txt)" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error title=The scan broke::It says nothing about the release. The log above has the reason."
+               exit 1 ;;
+          esac
+      - name: No published binary has a known vulnerability
+        env:
+          FOUND: ${{ steps.scan.outputs.found }}
+        run: |
+          [ -n "$FOUND" ] || exit 0
+          echo "$FOUND" >> "$GITHUB_STEP_SUMMARY"
+          echo "::error title=Known vulnerability in a release::$FOUND (https://pkg.go.dev/vuln/)"
+          exit 1

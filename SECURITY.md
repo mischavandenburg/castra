@@ -38,8 +38,14 @@ A devcontainer.json decides the remote user, and the user name ends up in the Ho
 
 ## Dependencies
 
-Direct dependencies are listed in `docs/dependencies.txt`, and CI fails when `go.mod` differs from that list, so nothing is added without a decision. The SSH protocol comes from `golang.org/x/crypto`, maintained by the Go team. `govulncheck` runs on every push. Everything else that touches untrusted input is the standard library.
+Direct dependencies are listed in `docs/dependencies.txt`, and CI fails when `go.mod` differs from that list, so nothing is added without a decision. The SSH protocol comes from `golang.org/x/crypto`, maintained by the Go team. Everything else that touches untrusted input is the standard library.
+
+`govulncheck` runs on every push, and every Monday on the binaries of the newest release, because a hole can become known long after a release was built. Dependabot proposes updates for the Go modules and the GitHub Actions once a week.
+
+## Which versions get fixes
+
+The newest release. A fix is always a new release; older versions are not patched. `mise use -g github:mischavandenburg/castra@latest` moves you to it. mise skips a release in its first 24 hours, so to get a fix on its first day, put `MISE_MINIMUM_RELEASE_AGE=0s` in front of that command.
 
 ## Reporting a problem
 
-Open an issue. If the problem could put users at risk, say only that you have a security report and how to reach you; the details move to a private channel from there, so a fix can land before they are public.
+Report a security problem in private: [open a private report](https://github.com/mischavandenburg/castra/security/advisories/new) on GitHub. Only you and the maintainer can read it, so a fix can land before the details are public. For everything else, open an issue.

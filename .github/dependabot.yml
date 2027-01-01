@@ -1,0 +1,28 @@
+# One pull request a week for the Go modules and one for the GitHub Actions.
+# Not covered, because Dependabot does not see them: the Go version in go.mod
+# (`toolchain`), and staticcheck and govulncheck, whose versions sit in
+# ci.yml, release.yml and scripts/scan-release.
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "03:00"
+    commit-message:
+      prefix: deps
+    groups:
+      go-modules:
+        patterns: ["*"]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "03:00"
+    commit-message:
+      prefix: deps
+    groups:
+      actions:
+        patterns: ["*"]

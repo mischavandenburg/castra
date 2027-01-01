@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# Looks up every binary of a published release in Go's vulnerability database.
+#
+#   scripts/scan-release [vX.Y.Z]     no tag: the newest stable release
+#
+# CI checks the code on main when someone pushes. This checks what people have
+# installed, against the database as it is today. A binary keeps the Go version
+# and the module versions it was built with, so main being clean says nothing
+# about a release.
+#
+# Exit codes:
+#   0  the scan ran to its end and no binary has a known vulnerability
+#   3  the scan ran to its end and found some; the last line names them
+#   2  wrong usage
+#   1  anything else: the scan did not run to its end and says nothing
+#      about the release
+set -euo pipefail
+
+repo="${GITHUB_REPOSITORY:-mischavandenburg/castra}"
+# The same version as in .github/workflows/ci.yml and release.yml.
+govulncheck=v1.9.0
+
+broken() {
+  echo "scan-release: $*; the scan did not run to its end" >&2
+  exit 1
+}
+
+tag="${1:-}"
+if [ $# -gt 1 ] || { [ -n "$tag" ] && [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; }; then
+  echo "usage: scripts/scan-release [vX.Y.Z]" >&2
+  exit 2
+fi
+if [ -z "$tag" ]; then
+  tag="$(gh release view --repo "$repo" --json tagName --jq .tagName)" || broken "cannot read the newest release of $repo"
+fi
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/release"
+
+gh release download "$tag" --repo "$repo" --dir "$work/release" --pattern 'castra_*.tar.gz' --pattern checksums.txt \
+  || broken "cannot download $tag"
+(cd "$work/release" && sha256sum --check --strict --quiet checksums.txt) || broken "the files of $tag do not match its checksums.txt"
+archives=("$work"/release/castra_*.tar.gz)
+[ "${#archives[@]}" -eq "$(wc -l < "$work/release/checksums.txt")" ] || broken "$tag has archives that are not in its checksums.txt"
+
+# Installed, not `go run`: go run replaces the tool's exit code with its own 1,
+# and then a finding and a failure look the same.
+GOBIN="$work/bin" go install "golang.org/x/vuln/cmd/govulncheck@$govulncheck" || broken "cannot install govulncheck $govulncheck"
+
+found=""
+for archive in "${archives[@]}"; do
+  name="$(basename "$archive" .tar.gz)"
+  mkdir "$work/$name"
+  tar -xzf "$archive" -C "$work/$name" castra || broken "no castra binary in $name.tar.gz"
+  echo "== $name"
+  code=0
+  "$work/bin/govulncheck" -mode binary "$work/$name/castra" > "$work/$name/report" || code=$?
+  cat "$work/$name/report"
+  case "$code" in
+    0) ;;
+    3) found+="$(sed -n 's/^Vulnerability #[0-9]*: //p' "$work/$name/report")"$'\n' ;;
+    *) broken "govulncheck stopped on $name with exit code $code" ;;
+  esac
+done
+
+if [ -n "$found" ]; then
+  echo "$tag has known vulnerabilities: $(sort -u <<< "$found" | xargs)"
+  exit 3
+fi
+echo "$tag: no known vulnerabilities in ${#archives[@]} binaries"
